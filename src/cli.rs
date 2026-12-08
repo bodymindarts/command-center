@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+use crate::harness::HarnessKind;
+
 #[derive(Parser)]
 #[command(name = "clat", about = "clat: command line agent tool")]
 pub struct Cli {
@@ -44,9 +46,13 @@ pub enum Command {
         #[arg(long)]
         project: Option<String>,
 
-        /// Bypass all permission checks for the spawned Claude Code session
+        /// Bypass all permission checks for the spawned agent session
         #[arg(long)]
         dangerously_skip_permissions: bool,
+
+        /// Agent harness to drive this task (claude or agy)
+        #[arg(long, value_enum)]
+        harness: Option<HarnessKind>,
     },
 
     /// List tasks and their status
@@ -112,14 +118,18 @@ pub enum Command {
         #[arg(long)]
         caffeinate: bool,
 
-        /// Bypass all permission checks for spawned Claude Code sessions
+        /// Bypass all permission checks for spawned agent sessions
         #[arg(long)]
         dangerously_skip_permissions: bool,
+
+        /// Default agent harness for ExO, PMs, and spawned tasks (claude or agy)
+        #[arg(long, value_enum)]
+        harness: Option<HarnessKind>,
     },
 
     /// Launch the ExO workspace (tmux + dashboard)
     Start {
-        /// Resume an existing Claude session by ID
+        /// Resume an existing session by ID
         #[arg(long)]
         resume: Option<String>,
 
@@ -127,9 +137,13 @@ pub enum Command {
         #[arg(long)]
         caffeinate: bool,
 
-        /// Bypass all permission checks for spawned Claude Code sessions
+        /// Bypass all permission checks for spawned agent sessions
         #[arg(long)]
         dangerously_skip_permissions: bool,
+
+        /// Default agent harness for ExO, PMs, and spawned tasks (claude or agy)
+        #[arg(long, value_enum)]
+        harness: Option<HarnessKind>,
     },
 
     /// Send a message to a running agent's tmux pane or a project PM

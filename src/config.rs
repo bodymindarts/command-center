@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 
+use crate::harness::HarnessKind;
+
 pub struct Paths {
     pub root: PathBuf,
     pub skills_dir: PathBuf,
@@ -32,12 +34,18 @@ impl Paths {
         Ok(())
     }
 
-    pub fn exo_session_file(&self) -> PathBuf {
-        self.data_dir.join("exo-session-id")
+    pub fn exo_session_file_for(&self, harness: HarnessKind) -> PathBuf {
+        match harness {
+            HarnessKind::Claude => self.data_dir.join("exo-session-id"),
+            HarnessKind::Agy => self.data_dir.join("exo-session-id-agy"),
+        }
     }
 
-    pub fn project_session_file(&self, project_id: &str) -> PathBuf {
-        self.data_dir.join(format!("pm-session-{project_id}"))
+    pub fn project_session_file_for(&self, project_id: &str, harness: HarnessKind) -> PathBuf {
+        match harness {
+            HarnessKind::Claude => self.data_dir.join(format!("pm-session-{project_id}")),
+            HarnessKind::Agy => self.data_dir.join(format!("pm-session-{project_id}-agy")),
+        }
     }
 }
 

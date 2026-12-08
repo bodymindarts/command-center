@@ -5,6 +5,15 @@ use std::path::PathBuf;
 use anyhow::Context;
 use serde_json::Value;
 
+/// Identifies which harness hook protocol originated a permission request,
+/// so the dashboard serializes the matching response JSON back over the socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HookProtocol {
+    #[default]
+    Claude,
+    Agy,
+}
+
 pub struct PermissionRequest {
     pub tool_name: String,
     pub tool_input: Option<Value>,
@@ -15,6 +24,8 @@ pub struct PermissionRequest {
     /// Used as a fallback when CWD-based task resolution fails
     /// (e.g. when the agent cd's outside its worktree).
     pub task_name_hint: Option<String>,
+    /// Which hook protocol to use when writing the decision response.
+    pub protocol: HookProtocol,
 }
 
 impl<'de> serde::Deserialize<'de> for PermissionRequest {
@@ -42,6 +53,7 @@ impl<'de> serde::Deserialize<'de> for PermissionRequest {
             cwd: raw.cwd,
             permission_suggestions: raw.permission_suggestions,
             task_name_hint: raw.task_name_hint,
+            protocol: HookProtocol::Claude,
         })
     }
 }
@@ -53,6 +65,20 @@ impl<'de> serde::Deserialize<'de> for PermissionRequest {
 /// separately through the channel — this enum is pure data.
 pub enum HookEvent {
     Permission(PermissionRequest),
+    /// `agy` PreToolUse hook event: fires before every tool call and acts as
+    /// both active-status signal and blocking permission gate.
+    AgyPreToolUse(PermissionRequest),
+    /// `agy` SessionStart hook event: reports the harness-generated conversation ID.
+    SessionStart {
+        cwd: String,
+        task_name_hint: Option<String>,
+        conversation_id: String,
+    },
+    /// `agy` PreInvocation hook event: fires before each model call.
+    PreInvocation {
+        cwd: String,
+        task_name_hint: Option<String>,
+    },
     Resolved {
         cwd: String,
         task_name_hint: Option<String>,
@@ -75,6 +101,8 @@ pub enum HookEvent {
         cwd: String,
         #[allow(dead_code)]
         task_name_hint: Option<String>,
+        /// Whether all background tasks are done (`fullyIdle` in `agy`; always `true` for Claude).
+        fully_idle: bool,
         #[allow(dead_code)]
         payload: Value,
     },
@@ -121,20 +149,66 @@ impl<'de> serde::Deserialize<'de> for HookEvent {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
+        let is_agy = value.get("_harness").and_then(|v| v.as_str()) == Some("agy");
+
         // New-style events use a `_hook` discriminator field injected by the hook script.
         if let Some(hook_type) = value.get("_hook").and_then(|v| v.as_str()) {
             let cwd = value["cwd"].as_str().unwrap_or("").to_string();
             return match hook_type {
+                "SessionStart" => {
+                    let conversation_id = value
+                        .get("conversationId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    Ok(HookEvent::SessionStart {
+                        cwd,
+                        task_name_hint,
+                        conversation_id,
+                    })
+                }
+                "PreInvocation" => Ok(HookEvent::PreInvocation {
+                    cwd,
+                    task_name_hint,
+                }),
+                "PreToolUse" if is_agy => {
+                    let tool_call = value.get("toolCall");
+                    let tool_name = tool_call
+                        .and_then(|tc| tc.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let tool_input = tool_call.and_then(|tc| tc.get("args")).cloned();
+                    let tool_input_summary = summarize_tool_input(&tool_name, tool_input.as_ref());
+                    let permission_suggestions =
+                        agy_permission_suggestions(&tool_name, tool_input.as_ref());
+                    Ok(HookEvent::AgyPreToolUse(PermissionRequest {
+                        tool_name,
+                        tool_input,
+                        tool_input_summary,
+                        cwd,
+                        permission_suggestions,
+                        task_name_hint,
+                        protocol: HookProtocol::Agy,
+                    }))
+                }
                 "PreToolUse" => Ok(HookEvent::PreToolUse {
                     cwd,
                     task_name_hint,
                     payload: value,
                 }),
-                "Stop" => Ok(HookEvent::Stop {
-                    cwd,
-                    task_name_hint,
-                    payload: value,
-                }),
+                "Stop" => {
+                    let fully_idle = value
+                        .get("fullyIdle")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    Ok(HookEvent::Stop {
+                        cwd,
+                        task_name_hint,
+                        fully_idle,
+                        payload: value,
+                    })
+                }
                 "UserPromptSubmit" => Ok(HookEvent::UserPromptSubmit {
                     cwd,
                     task_name_hint,
@@ -255,24 +329,159 @@ pub fn make_response_json(
     message: Option<&str>,
     updated_permissions: Option<&[Value]>,
 ) -> String {
-    let behavior = if allow { "allow" } else { "deny" };
-    let mut decision = serde_json::json!({ "behavior": behavior });
-    if let Some(msg) = message {
-        decision["message"] = Value::String(msg.to_string());
-    }
-    if allow
-        && let Some(perms) = updated_permissions
-        && !perms.is_empty()
-    {
-        decision["updatedPermissions"] = Value::Array(perms.to_vec());
-    }
-    serde_json::json!({
-        "hookSpecificOutput": {
-            "hookEventName": "PermissionRequest",
-            "decision": decision
+    make_response_json_for(HookProtocol::Claude, allow, message, updated_permissions)
+}
+
+/// Format a permission decision response matching the originating harness's hook schema.
+///
+/// - `Claude` (`PermissionRequest`): `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{...}}}`
+/// - `Agy` (`PreToolUse`, strict protojson): `{"decision":"auto_approve"|"deny","reason":...,"permissionOverrides":...}`
+pub fn make_response_json_for(
+    protocol: HookProtocol,
+    allow: bool,
+    message: Option<&str>,
+    updated_permissions: Option<&[Value]>,
+) -> String {
+    match protocol {
+        HookProtocol::Claude => {
+            let behavior = if allow { "allow" } else { "deny" };
+            let mut decision = serde_json::json!({ "behavior": behavior });
+            if let Some(msg) = message {
+                decision["message"] = Value::String(msg.to_string());
+            }
+            if allow
+                && let Some(perms) = updated_permissions
+                && !perms.is_empty()
+            {
+                decision["updatedPermissions"] = Value::Array(perms.to_vec());
+            }
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": decision
+                }
+            })
+            .to_string()
         }
-    })
-    .to_string()
+        HookProtocol::Agy => {
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "decision".to_string(),
+                Value::String(if allow { "auto_approve" } else { "deny" }.to_string()),
+            );
+            if let Some(msg) = message {
+                obj.insert("reason".to_string(), Value::String(msg.to_string()));
+            }
+            if allow && let Some(perms) = updated_permissions {
+                let overrides: Vec<Value> = perms
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| Value::String(s.to_string())))
+                    .collect();
+                if !overrides.is_empty() {
+                    obj.insert("permissionOverrides".to_string(), Value::Array(overrides));
+                }
+            }
+            Value::Object(obj).to_string()
+        }
+    }
+}
+
+/// Format a response answering an `AskUserQuestion` / `ask_question` prompt.
+pub fn make_askuser_response_json(protocol: HookProtocol, answer: &str) -> String {
+    match protocol {
+        HookProtocol::Claude => make_response_json_for(protocol, true, Some(answer), None),
+        HookProtocol::Agy => {
+            let reason = format!(
+                "The user answered your question via the Command Center dashboard: \"{answer}\". \
+                 Treat this as the user's answer and proceed without re-asking."
+            );
+            make_response_json_for(protocol, false, Some(&reason), None)
+        }
+    }
+}
+
+/// Derive a synthetic `permissionOverrides` rule string for an `agy` tool call,
+/// used when the operator presses Trust (`Ctrl+T`) or Telegram "Trust".
+pub fn agy_trust_key(tool_name: &str, tool_input: Option<&Value>) -> String {
+    match tool_name {
+        "run_command" => {
+            let cmd = tool_input
+                .and_then(|v| v.get("CommandLine"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let prefix = command_trust_prefix(cmd);
+            if prefix.is_empty() {
+                "command(*)".to_string()
+            } else {
+                format!("command({prefix})")
+            }
+        }
+        "call_mcp_tool" => {
+            let server = tool_input
+                .and_then(|v| v.get("ServerName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("*");
+            let tool = tool_input
+                .and_then(|v| v.get("ToolName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("*");
+            format!("mcp({server}/{tool})")
+        }
+        name if name.starts_with("mcp_") => {
+            // Eager MCP tool: mcp_<server>_<tool>
+            format!("tool:{name}")
+        }
+        "read_url_content" => {
+            let url = tool_input
+                .and_then(|v| v.get("Url").or_else(|| v.get("url")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("*");
+            if let Some(host) = extract_url_host(url) {
+                format!("read_url({host})")
+            } else {
+                "read_url(*)".to_string()
+            }
+        }
+        other => format!("tool:{other}"),
+    }
+}
+
+fn agy_permission_suggestions(tool_name: &str, tool_input: Option<&Value>) -> Vec<Value> {
+    let key = agy_trust_key(tool_name, tool_input);
+    // Only valid agy permission resource strings go into permissionOverrides.
+    if key.starts_with("command(")
+        || key.starts_with("mcp(")
+        || key.starts_with("read_url(")
+        || key.starts_with("read_file(")
+        || key.starts_with("write_file(")
+    {
+        vec![Value::String(key)]
+    } else {
+        vec![]
+    }
+}
+
+fn command_trust_prefix(cmd: &str) -> String {
+    let mut parts = cmd.split_whitespace();
+    let Some(first) = parts.next() else {
+        return String::new();
+    };
+    match parts.next() {
+        Some(second) if !second.starts_with('-') && !second.contains('/') => {
+            format!("{first} {second}")
+        }
+        _ => first.to_string(),
+    }
+}
+
+fn extract_url_host(url: &str) -> Option<&str> {
+    let after_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host_port = after_scheme.split('/').next()?;
+    let host = host_port.split(':').next()?;
+    if host.is_empty() { None } else { Some(host) }
 }
 
 pub fn parse_request_json(json: &str) -> Option<PermissionRequest> {
@@ -474,19 +683,31 @@ pub fn prompt_request(tool: &str, input_summary: &str, response_file: &str) -> a
 
 /// Extract the target path from a file-targeting tool_input.
 ///
-/// - Read, Edit, Write use `file_path`
-/// - Grep and Glob use `path` (optional — returns None when absent,
-///   meaning the tool defaults to cwd which is inside the worktree).
+/// Supports both Claude Code and `agy` tool names/parameter keys:
+/// - Claude: `Read`/`Edit`/`Write` (`file_path`), `Grep`/`Glob` (`path`)
+/// - Agy: `read_file`/`edit_file`/`write_file` (`Path`), legacy `view_file`/`write_to_file`/
+///   `replace_file_content`/`multi_replace_file_content`/`sed_file` (`AbsolutePath`/`TargetFile`/`Path`),
+///   `list_dir`/`find_by_name`/`grep_search` (`DirectoryPath`/`SearchDirectory`/`SearchPath`).
 pub fn worktree_scope_target(tool_name: &str, tool_input: &Value) -> Option<String> {
-    let key = match tool_name {
-        "Read" | "Edit" | "Write" => "file_path",
-        "Grep" | "Glob" => "path",
+    let keys: &[&str] = match tool_name {
+        "Read" | "Edit" | "Write" => &["file_path"],
+        "Grep" | "Glob" => &["path"],
+        "read_file" | "edit_file" | "write_file" => &["Path", "path"],
+        "view_file" => &["AbsolutePath", "Path"],
+        "write_to_file" | "replace_file_content" | "multi_replace_file_content" | "sed_file" => {
+            &["TargetFile", "Path"]
+        }
+        "list_dir" => &["DirectoryPath", "Path"],
+        "find_by_name" => &["SearchDirectory", "Path"],
+        "grep_search" => &["SearchPath", "Path"],
         _ => return None,
     };
-    tool_input
-        .get(key)
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+    for key in keys {
+        if let Some(s) = tool_input.get(*key).and_then(|v| v.as_str()) {
+            return Some(s.to_string());
+        }
+    }
+    None
 }
 
 /// Check whether `target` is outside the worktree rooted at `cwd`.
@@ -557,10 +778,24 @@ pub(crate) fn summarize_tool_input(tool_name: &str, input: Option<&Value>) -> St
 
     match tool_name {
         "Bash" => str_field("command"),
+        "run_command" => str_field("CommandLine"),
         "Edit" | "Write" | "Read" => str_field("file_path"),
+        "read_file" | "edit_file" | "write_file" => str_field("Path"),
+        "view_file" => {
+            let p = str_field("AbsolutePath");
+            if p.is_empty() { str_field("Path") } else { p }
+        }
+        "write_to_file" | "replace_file_content" | "multi_replace_file_content" | "sed_file" => {
+            let p = str_field("TargetFile");
+            if p.is_empty() { str_field("Path") } else { p }
+        }
         "NotebookEdit" => str_field("notebook_path"),
-        "WebSearch" => str_field("query"),
+        "WebSearch" | "search_web" => str_field("query"),
         "WebFetch" => str_field("url"),
+        "read_url_content" => {
+            let u = str_field("Url");
+            if u.is_empty() { str_field("url") } else { u }
+        }
         "Glob" => str_field("pattern"),
         "Grep" => {
             let pattern = str_field("pattern");
@@ -571,7 +806,33 @@ pub(crate) fn summarize_tool_input(tool_name: &str, input: Option<&Value>) -> St
                 format!("{pattern} in {path}")
             }
         }
+        "call_mcp_tool" => {
+            let server = str_field("ServerName");
+            let tool = str_field("ToolName");
+            if server.is_empty() {
+                tool
+            } else {
+                format!("{server}/{tool}")
+            }
+        }
+        "ask_question" => input
+            .get("questions")
+            .and_then(|q| q.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|first| first.get("question"))
+            .and_then(|v| v.as_str())
+            .map(|s| truncate(s, 100))
+            .unwrap_or_default(),
         "Agent" => truncate(&str_field("prompt"), 100),
+        "invoke_subagent" => {
+            let role = str_field("Role");
+            let prompt = truncate(&str_field("Prompt"), 80);
+            if role.is_empty() {
+                prompt
+            } else {
+                format!("{role}: {prompt}")
+            }
+        }
         _ => {
             // Show the first string value found so there's always *something*
             if let Some(obj) = input.as_object() {
@@ -1132,6 +1393,104 @@ mod tests {
                 .as_str()
                 .unwrap(),
             "allow"
+        );
+    }
+
+    // -- Agy hook protocol tests --
+
+    #[test]
+    fn deser_agy_session_start() {
+        let json = r#"{"_harness":"agy","_hook":"SessionStart","_task_name":"fix-1","conversationId":"3fff7c60-f002-44f7-b1c0-b9c2e99f48da","cwd":"/wt/fix-1"}"#;
+        match deser(json) {
+            HookEvent::SessionStart {
+                cwd,
+                task_name_hint,
+                conversation_id,
+            } => {
+                assert_eq!(cwd, "/wt/fix-1");
+                assert_eq!(task_name_hint.as_deref(), Some("fix-1"));
+                assert_eq!(conversation_id, "3fff7c60-f002-44f7-b1c0-b9c2e99f48da");
+            }
+            _ => panic!("expected SessionStart"),
+        }
+    }
+
+    #[test]
+    fn deser_agy_pre_tool_use_run_command() {
+        let json = r#"{"_harness":"agy","_hook":"PreToolUse","_task_name":"eng","cwd":"/wt/eng","toolCall":{"id":"c1","name":"run_command","args":{"CommandLine":"git push origin main"}}}"#;
+        match deser(json) {
+            HookEvent::AgyPreToolUse(req) => {
+                assert_eq!(req.protocol, HookProtocol::Agy);
+                assert_eq!(req.tool_name, "run_command");
+                assert_eq!(req.tool_input_summary, "git push origin main");
+                assert_eq!(req.task_name_hint.as_deref(), Some("eng"));
+                assert_eq!(
+                    req.permission_suggestions,
+                    vec![serde_json::json!("command(git push)")]
+                );
+            }
+            _ => panic!("expected AgyPreToolUse"),
+        }
+    }
+
+    #[test]
+    fn deser_agy_stop_respects_fully_idle() {
+        let not_idle = r#"{"_harness":"agy","_hook":"Stop","cwd":"/wt/eng","fullyIdle":false}"#;
+        assert!(matches!(
+            deser(not_idle),
+            HookEvent::Stop {
+                fully_idle: false,
+                ..
+            }
+        ));
+
+        let idle = r#"{"_harness":"agy","_hook":"Stop","cwd":"/wt/eng","fullyIdle":true}"#;
+        assert!(matches!(
+            deser(idle),
+            HookEvent::Stop {
+                fully_idle: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn make_response_json_agy_protojson_contract() {
+        let overrides = vec![serde_json::json!("command(git push)")];
+        let allow_json = make_response_json_for(HookProtocol::Agy, true, None, Some(&overrides));
+        let parsed: Value = serde_json::from_str(&allow_json).unwrap();
+        assert_eq!(parsed["decision"], "auto_approve");
+        assert_eq!(parsed["permissionOverrides"][0], "command(git push)");
+        assert!(parsed.get("hookSpecificOutput").is_none());
+
+        let deny_json = make_response_json_for(HookProtocol::Agy, false, Some("Blocked"), None);
+        let parsed: Value = serde_json::from_str(&deny_json).unwrap();
+        assert_eq!(parsed["decision"], "deny");
+        assert_eq!(parsed["reason"], "Blocked");
+    }
+
+    #[test]
+    fn make_askuser_response_agy_embeds_answer_in_deny_reason() {
+        let json = make_askuser_response_json(HookProtocol::Agy, "Option A");
+        let parsed: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["decision"], "deny");
+        assert!(parsed["reason"].as_str().unwrap().contains("Option A"));
+    }
+
+    #[test]
+    fn worktree_scope_target_supports_agy_tools() {
+        let input = serde_json::json!({"Path": "/wt/src/main.rs"});
+        assert_eq!(
+            worktree_scope_target("read_file", &input).as_deref(),
+            Some("/wt/src/main.rs")
+        );
+        assert_eq!(
+            worktree_scope_target("edit_file", &input).as_deref(),
+            Some("/wt/src/main.rs")
+        );
+        assert_eq!(
+            worktree_scope_target("write_file", &input).as_deref(),
+            Some("/wt/src/main.rs")
         );
     }
 }

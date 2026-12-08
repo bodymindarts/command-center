@@ -119,10 +119,10 @@ const EXO_CHAT: ChatId = ChatId::Exo;
 pub struct ClatApp<R: Runtime> {
     store: Store,
     runtime: R,
-    /// Pluggable harness registry, keyed by `HarnessKind`. Phase 1 only
-    /// registers `Claude`; future phases add additional implementations
-    /// (e.g. `Goose`) by inserting into this map at construction time.
+    /// Pluggable harness registry, keyed by `HarnessKind`.
     harnesses: HashMap<HarnessKind, Arc<dyn Harness<R>>>,
+    /// Default harness used when neither `--harness` nor the skill specifies one.
+    default_harness: HarnessKind,
     paths: Paths,
     skip_permissions: bool,
     jwt_signer: JwtSigner,
@@ -144,7 +144,11 @@ impl<R: Runtime> ClatApp<R> {
             .ok_or_else(|| anyhow::anyhow!("harness '{kind:?}' is not registered"))
     }
 
-    pub async fn init(runtime: R, skip_permissions: bool) -> anyhow::Result<Self> {
+    pub async fn init_with_harness(
+        runtime: R,
+        skip_permissions: bool,
+        harness_override: Option<HarnessKind>,
+    ) -> anyhow::Result<Self> {
         let paths = Paths::resolve()?;
         paths.ensure_dirs()?;
         let store = Store::open(&paths.db_path).await?;
@@ -166,19 +170,29 @@ impl<R: Runtime> ClatApp<R> {
         // inherit the dashboard's --dangerously-skip-permissions.
         let skip_permissions =
             skip_permissions || crate::permission::read_skip_permissions_breadcrumb(&paths.root);
+        let default_harness = harness_override
+            .or_else(crate::harness::read_harness_env)
+            .or_else(|| crate::harness::read_harness_breadcrumb(&paths.root))
+            .unwrap_or_default();
         let jwt_signer = JwtSigner::load_or_create(&paths.data_dir.join("jwt-secret"))?;
         let mut harnesses: HashMap<HarnessKind, Arc<dyn Harness<R>>> = HashMap::new();
         harnesses.insert(HarnessKind::Claude, Arc::new(crate::harness::ClaudeHarness));
+        harnesses.insert(HarnessKind::Agy, Arc::new(crate::harness::AgyHarness));
         Ok(Self {
             store,
             runtime,
             harnesses,
+            default_harness,
             paths,
             skip_permissions,
             jwt_signer,
             watch: OnceLock::new(),
             memory,
         })
+    }
+
+    pub fn default_harness(&self) -> HarnessKind {
+        self.default_harness
     }
 
     pub fn watch(&self) -> &crate::watch::WatchService {
@@ -247,11 +261,13 @@ impl<R: Runtime> ClatApp<R> {
             .await
             .unwrap();
         let mut harnesses: HashMap<HarnessKind, Arc<dyn Harness<R>>> = HashMap::new();
-        harnesses.insert(HarnessKind::Claude, harness);
+        harnesses.insert(HarnessKind::Claude, Arc::clone(&harness));
+        harnesses.insert(HarnessKind::Agy, harness);
         Self {
             store,
             runtime,
             harnesses,
+            default_harness: HarnessKind::Claude,
             paths,
             skip_permissions: false,
             jwt_signer,
@@ -282,28 +298,54 @@ impl<R: Runtime> ClatApp<R> {
     }
 
     pub fn read_exo_session_id(&self) -> Option<String> {
-        std::fs::read_to_string(self.paths.exo_session_file())
+        std::fs::read_to_string(self.paths.exo_session_file_for(self.default_harness))
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     }
 
     pub fn write_exo_session_id(&self, session_id: &str) {
-        let _ = std::fs::write(self.paths.exo_session_file(), session_id);
+        let _ = std::fs::write(
+            self.paths.exo_session_file_for(self.default_harness),
+            session_id,
+        );
     }
 
     pub fn read_project_session_id(&self, project_id: &ProjectId) -> Option<String> {
-        std::fs::read_to_string(self.paths.project_session_file(&project_id.to_string()))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        std::fs::read_to_string(
+            self.paths
+                .project_session_file_for(&project_id.to_string(), self.default_harness),
+        )
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
     }
 
     pub fn write_project_session_id(&self, project_id: &ProjectId, session_id: &str) {
         let _ = std::fs::write(
-            self.paths.project_session_file(&project_id.to_string()),
+            self.paths
+                .project_session_file_for(&project_id.to_string(), self.default_harness),
             session_id,
         );
+    }
+
+    /// Persist a harness-generated session/conversation ID for a running task
+    /// (called when `agy`'s `SessionStart` hook reports its `conversationId`).
+    pub async fn update_task_session_id_by_name(
+        &self,
+        task_name: &str,
+        session_id: ClaudeSessionId,
+    ) -> anyhow::Result<()> {
+        if let Some(mut task) = self
+            .store
+            .tasks
+            .maybe_find_by_name_running(task_name)
+            .await?
+            && task.update_session_id(session_id).did_execute()
+        {
+            self.store.tasks.update(&mut task).await?;
+        }
+        Ok(())
     }
 
     pub async fn spawn(&self, req: SpawnRequest<'_>) -> anyhow::Result<SpawnOutput> {
@@ -331,8 +373,11 @@ impl<R: Runtime> ClatApp<R> {
             base_tools: &skill.agent.base_tools,
             bash_patterns: &skill.agent.allowed_bash_patterns,
         };
-        // Resolve harness: per-spawn override > skill default > Claude.
-        let harness_kind = req.harness.or(skill.agent.harness).unwrap_or_default();
+        // Resolve harness: per-spawn override > skill default > app default.
+        let harness_kind = req
+            .harness
+            .or(skill.agent.harness)
+            .unwrap_or(self.default_harness);
         let harness = self.harness(harness_kind)?;
         // Sign a JWT for this task so the MCP server can identify the caller.
         let jwt_token = {
@@ -389,8 +434,12 @@ impl<R: Runtime> ClatApp<R> {
             None => None,
         };
         if let Some(ref name) = req.project {
-            let breadcrumb = work_dir.join(".claude").join("project");
-            let _ = std::fs::write(&breadcrumb, name);
+            let breadcrumb_dir = match harness_kind {
+                HarnessKind::Claude => work_dir.join(".claude"),
+                HarnessKind::Agy => work_dir.join(".agents"),
+            };
+            let _ = std::fs::create_dir_all(&breadcrumb_dir);
+            let _ = std::fs::write(breadcrumb_dir.join("project"), name);
         }
 
         // 5. Insert task into DB

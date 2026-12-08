@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 
 use crate::app::ClatApp;
 use crate::assistant::{AssistantEvent, AssistantSession, EXO_SYSTEM_PROMPT, SessionKey};
+use crate::harness::HarnessKind;
 use crate::permission::HookEvent;
 use crate::primitives::ProjectId;
 use crate::runtime::Runtime;
@@ -36,12 +37,15 @@ struct ProjectContext {
 }
 
 impl ProjectContext {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         session_key: SessionKey,
         session_id: Option<&str>,
         system_prompt: &str,
         event_tx: mpsc::UnboundedSender<(SessionKey, AssistantEvent)>,
         skip_permissions: bool,
+        harness: HarnessKind,
+        project_root: std::path::PathBuf,
     ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let session = AssistantSession::new(
@@ -51,6 +55,8 @@ impl ProjectContext {
             system_prompt,
             event_tx,
             skip_permissions,
+            harness,
+            project_root,
         );
         ProjectContext { session, cancel }
     }
@@ -99,6 +105,8 @@ async fn init_project_context<R: Runtime>(
         &prompt,
         event_tx,
         skip_permissions,
+        app.default_harness(),
+        app.project_root().to_path_buf(),
     )
 }
 
@@ -182,6 +190,8 @@ pub async fn run<R: Runtime>(
         EXO_SYSTEM_PROMPT,
         assistant_tx.clone(),
         skip_permissions,
+        app.default_harness(),
+        app.project_root().to_path_buf(),
     );
 
     // Project contexts: one per project, keyed by project ID
@@ -318,7 +328,7 @@ pub async fn run<R: Runtime>(
                     outcome: "⚪ Denied (dashboard closed)".to_string(),
                 });
             }
-            let _ = handlers::write_response_to_stream(perm.stream, false, None);
+            let _ = handlers::write_response_to_stream(perm.stream, perm.protocol, false, None);
         }
     }
     let _ = std::fs::remove_file(&socket_path);

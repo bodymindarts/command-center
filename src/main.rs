@@ -36,6 +36,7 @@ async fn main() -> anyhow::Result<()> {
         resume: None,
         caffeinate: false,
         dangerously_skip_permissions: false,
+        harness: None,
     });
 
     let skip_permissions = match &command {
@@ -53,7 +54,11 @@ async fn main() -> anyhow::Result<()> {
         } => *dangerously_skip_permissions,
         _ => false,
     };
-    let app = ClatApp::init(TmuxRuntime, skip_permissions).await?;
+    let default_harness = match &command {
+        Command::Dash { harness, .. } | Command::Start { harness, .. } => *harness,
+        _ => None,
+    };
+    let app = ClatApp::init_with_harness(TmuxRuntime, skip_permissions, default_harness).await?;
 
     match command {
         Command::Spawn {
@@ -65,6 +70,7 @@ async fn main() -> anyhow::Result<()> {
             no_worktree,
             scratch,
             project,
+            harness,
             ..
         } => {
             cmd_spawn(
@@ -78,6 +84,7 @@ async fn main() -> anyhow::Result<()> {
                     no_worktree,
                     scratch,
                     project,
+                    harness,
                 },
             )
             .await?
@@ -93,8 +100,11 @@ async fn main() -> anyhow::Result<()> {
             resume, caffeinate, ..
         } => cmd_dash(app, resume.as_deref(), caffeinate).await?,
         Command::Start {
-            resume, caffeinate, ..
-        } => cmd_start(resume.as_deref(), caffeinate, skip_permissions)?,
+            resume,
+            caffeinate,
+            harness,
+            ..
+        } => cmd_start(resume.as_deref(), caffeinate, skip_permissions, harness)?,
         Command::Goto { id } => cmd_goto(app, &id).await?,
         Command::Send {
             project,
@@ -139,14 +149,16 @@ async fn cmd_dash<R: Runtime>(
     let app = Arc::new(app);
     let project_root = app.project_root().to_path_buf();
 
+    harness::write_harness_breadcrumb(&project_root, app.default_harness());
+
     // Start MCP server on localhost.
     const MCP_PORT: u16 = 9111;
     match mcp::start_mcp_server(Arc::clone(&app), MCP_PORT).await {
         Ok(url) => {
             mcp::write_mcp_url_breadcrumb(&project_root, &url);
-            // Write a project-root .mcp.json with an ExO-scoped JWT (no project)
-            // so the ExO Claude Code session connects without inheriting a stale
-            // project association.
+            // Write a project-root .mcp.json (Claude) and .agents/mcp_config.json (agy)
+            // with an ExO-scoped JWT (no project) so the ExO session connects without
+            // inheriting a stale project association.
             let exo_claims = crate::jwt::AgentClaims {
                 sub: "exo".into(),
                 role: "exo".into(),
@@ -169,6 +181,8 @@ async fn cmd_dash<R: Runtime>(
                     project_root.join(".mcp.json"),
                     serde_json::to_string_pretty(&mcp_json).unwrap(),
                 );
+                let _ = harness::write_agy_mcp_config(&project_root, &url, &token);
+                harness::exclude_from_git_best_effort(&project_root, ".agents/");
             }
         }
         Err(e) => {
@@ -177,8 +191,10 @@ async fn cmd_dash<R: Runtime>(
     }
 
     let result = tui::run(app, resume, caffeinate).await;
+    harness::remove_harness_breadcrumb(&project_root);
     mcp::remove_mcp_url_breadcrumb(&project_root);
     let _ = std::fs::remove_file(project_root.join(".mcp.json"));
+    let _ = std::fs::remove_file(project_root.join(".agents/mcp_config.json"));
     result
 }
 
@@ -191,6 +207,7 @@ struct SpawnOpts {
     no_worktree: bool,
     scratch: bool,
     project: Option<String>,
+    harness: Option<harness::HarnessKind>,
 }
 
 async fn cmd_spawn<R: Runtime>(app: ClatApp<R>, opts: SpawnOpts) -> anyhow::Result<()> {
@@ -225,7 +242,8 @@ async fn cmd_spawn<R: Runtime>(app: ClatApp<R>, opts: SpawnOpts) -> anyhow::Resu
 
     // Inherit project from parent task's breadcrumb if not explicitly set.
     let project = opts.project.or_else(|| {
-        std::fs::read_to_string(".claude/project")
+        std::fs::read_to_string(".agents/project")
+            .or_else(|_| std::fs::read_to_string(".claude/project"))
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -239,7 +257,7 @@ async fn cmd_spawn<R: Runtime>(app: ClatApp<R>, opts: SpawnOpts) -> anyhow::Resu
             work_dir_mode,
             prompt_mode,
             project,
-            harness: None,
+            harness: opts.harness,
         })
         .await?;
     println!(
@@ -422,6 +440,7 @@ fn cmd_start(
     resume: Option<&str>,
     caffeinate: bool,
     dangerously_skip_permissions: bool,
+    harness: Option<harness::HarnessKind>,
 ) -> anyhow::Result<()> {
     let exe = std::env::current_exe()
         .context("failed to resolve current executable")?
@@ -437,6 +456,9 @@ fn cmd_start(
     }
     if dangerously_skip_permissions {
         dash_cmd.push_str(" --dangerously-skip-permissions");
+    }
+    if let Some(h) = harness {
+        dash_cmd.push_str(&format!(" --harness {h}"));
     }
 
     if std::env::var("TMUX").is_ok() {

@@ -49,7 +49,23 @@ clat dash --dangerously-skip-permissions
 clat spawn "task" -p task="..." --dangerously-skip-permissions
 ```
 
-This passes `--dangerously-skip-permissions` to every Claude Code subprocess (ExO, PM sessions, and spawned worker agents). All permission hooks are bypassed and tool restrictions (`--allowedTools`) are lifted — Claude gets unrestricted access to your system. Use this only in trusted, sandboxed environments where you want fully autonomous operation without approval prompts.
+This passes `--dangerously-skip-permissions` to every agent subprocess (ExO, PM sessions, and spawned worker agents). All permission hooks are bypassed and tool restrictions are lifted — the agent gets unrestricted access to your system. Use this only in trusted, sandboxed environments where you want fully autonomous operation without approval prompts.
+
+#### Choosing an agent harness (`claude` or `agy`)
+
+Command Center supports both Claude Code (`claude`, default) and Google Antigravity CLI (`agy`) as the underlying agent harness for ExO, PM sessions, and worker tasks:
+
+```sh
+clat start --harness agy                         # run ExO, PMs, and spawned tasks on agy
+clat dash --harness agy                          # standalone dashboard on agy
+clat spawn "fix-bug" --harness agy -p task="..." # spawn a single task on agy
+CLAT_HARNESS=agy clat start                      # set default harness via env var
+```
+
+Individual skills can also pin a harness in `skills/<name>.toml` under `[agent]` (`harness = "agy"`). Optional model overrides for `agy`:
+
+- `CLAT_AGY_TASK_MODEL` (default: `gemini-4-hydrogen-high`) — model slug for spawned worker tasks
+- `CLAT_AGY_ASSISTANT_MODEL` (default: `gemini-4-neon-high`) — model slug for ExO and PM sessions
 
 **Global shortcuts** (work everywhere):
 

@@ -31,9 +31,11 @@ exec "$REAL_TMUX" -L "$TMUX_SOCKET" "\$@"
 WRAPPER
     chmod +x "$TEST_DIR/bin/tmux"
 
-    # Mock claude binary (spawn_agent resolves it via `which`)
+    # Mock claude and agy binaries (spawn_agent resolves them via `which`)
     printf '#!/bin/bash\nexec sleep infinity\n' > "$TEST_DIR/bin/claude"
     chmod +x "$TEST_DIR/bin/claude"
+    printf '#!/bin/bash\nexec sleep infinity\n' > "$TEST_DIR/bin/agy"
+    chmod +x "$TEST_DIR/bin/agy"
 
     # Wrapper + mock must come first in PATH
     export PATH="$TEST_DIR/bin:$PATH"
@@ -462,4 +464,34 @@ REQJSON
     [[ "$output" == *"YOU:"* ]]
     [[ "$output" == *"first message"* ]]
     [[ "$output" == *"second message"* ]]
+}
+
+# --- agy harness spawn glue ---
+
+@test "spawn with --harness agy writes .agents config and launches agy" {
+    cd "$PROJECT_DIR"
+    run clat spawn --repo . --harness agy agy-test --skill noop
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Spawned task agy-test"* ]]
+
+    local worktree
+    worktree=$(find_worktree agy-test)
+    [ -n "$worktree" ]
+    [ -d "$worktree/.agents" ]
+    [ -f "$worktree/.agents/hooks.json" ]
+    [ -x "$worktree/.agents/hooks/pre-tool-use.sh" ]
+    [ -x "$worktree/.agents/hooks/session-start.sh" ]
+    [ -f "$worktree/.agents/session-settings.json" ]
+    [ -f "$worktree/.agents/policy.json" ]
+    [ -x "$worktree/.agents/launch.sh" ]
+
+    # Session settings should trust the worktree and disable altScreenMode
+    jq -e '.altScreenMode == "never"' "$worktree/.agents/session-settings.json" > /dev/null
+    jq -e '.trustedWorkspaces | length >= 1' "$worktree/.agents/session-settings.json" > /dev/null
+
+    # Launch script should invoke agy with --settings and -i
+    grep -q 'agy' "$worktree/.agents/launch.sh"
+    grep -q -- '--settings .agents/session-settings.json' "$worktree/.agents/launch.sh"
+    grep -q -- '-i ' "$worktree/.agents/launch.sh"
 }

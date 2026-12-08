@@ -1064,7 +1064,8 @@ impl<R: Runtime> ClatMcpServer<R> {
 
         // Inherit project from parent task breadcrumb if not explicitly set.
         let project = project.or_else(|| {
-            std::fs::read_to_string(".claude/project")
+            std::fs::read_to_string(".agents/project")
+                .or_else(|_| std::fs::read_to_string(".claude/project"))
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
