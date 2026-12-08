@@ -36,10 +36,6 @@ pub const DEFAULT_AGY_TASK_MODEL: &str = "gemini-4-hydrogen-high";
 /// Default `agy` model for ExO and PM sessions (analogous to Claude's `opus`).
 pub const DEFAULT_AGY_ASSISTANT_MODEL: &str = "gemini-4-neon-high";
 
-/// Breadcrumb file recording the dashboard's active default harness so CLI/MCP
-/// spawns inherit `--harness agy` automatically.
-const HARNESS_BREADCRUMB: &str = "data/default-harness";
-
 /// Identifies which agent harness drives a task or assistant session.
 #[derive(
     Debug,
@@ -87,27 +83,6 @@ pub fn read_harness_env() -> Option<HarnessKind> {
     std::env::var(HARNESS_ENV)
         .ok()
         .and_then(|v| v.parse::<HarnessKind>().ok())
-}
-
-/// Write the active default harness breadcrumb in the project root.
-pub fn write_harness_breadcrumb(project_root: &Path, harness: HarnessKind) {
-    let path = project_root.join(HARNESS_BREADCRUMB);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(path, harness.to_string());
-}
-
-/// Remove the default harness breadcrumb on dashboard shutdown.
-pub fn remove_harness_breadcrumb(project_root: &Path) {
-    let _ = std::fs::remove_file(project_root.join(HARNESS_BREADCRUMB));
-}
-
-/// Read the active default harness from the breadcrumb file.
-pub fn read_harness_breadcrumb(project_root: &Path) -> Option<HarnessKind> {
-    std::fs::read_to_string(project_root.join(HARNESS_BREADCRUMB))
-        .ok()
-        .and_then(|s| s.parse::<HarnessKind>().ok())
 }
 
 /// Resolve the `agy` task model slug (`CLAT_AGY_TASK_MODEL` or default).
@@ -385,9 +360,12 @@ fn setup_worktree_config(
         // Embed CC_PERM_SOCKET into hook commands so agents connect
         // to this dashboard's session-scoped permission socket.
         // Try env var first (TUI process), then breadcrumb file (CLI spawns).
-        let sock_path = std::env::var(crate::permission::SOCKET_ENV)
-            .ok()
-            .or_else(|| crate::permission::read_socket_breadcrumb(repo_root));
+        let claude_data_dir = crate::config::resolve_data_dir(repo_root, HarnessKind::Claude);
+        let sock_path = crate::permission::read_socket_breadcrumb_in(
+            &claude_data_dir,
+            repo_root,
+            HarnessKind::Claude,
+        );
         if let Some(sock_path) = sock_path {
             embed_env_in_hooks(&mut settings, &sock_path, task_name);
             // Write perm-socket breadcrumb into the worktree so that
@@ -398,7 +376,9 @@ fn setup_worktree_config(
         // Write .mcp.json at worktree root so Claude Code discovers the MCP server.
         // Claude Code reads MCP servers from .mcp.json (project scope), NOT from
         // the mcpServers key in settings.local.json.
-        if let Some(mcp_url) = crate::mcp::read_mcp_url_breadcrumb(repo_root) {
+        if let Some(mcp_url) =
+            crate::mcp::read_mcp_url_breadcrumb_in(&claude_data_dir, repo_root, HarnessKind::Claude)
+        {
             // Read existing .mcp.json (target repo may have committed servers) or start fresh.
             let mcp_path = worktree_path.join(".mcp.json");
             let mut mcp_config: serde_json::Value = if mcp_path.exists() {
@@ -901,6 +881,27 @@ impl<R: Runtime> Harness<R> for AgyHarness {
         // Prefer standard macOS/POSIX `/bin/zsh` over Nix-profile shells so
         // `agy`'s macOS Seatbelt sandbox doesn't fail on `execvp()` if enabled.
         script.push_str("[ -x /bin/zsh ] && export SHELL=/bin/zsh\n");
+        // Keep any `clat` CLI commands run by this worker pinned to the `agy` instance.
+        script.push_str("export CLAT_HARNESS=agy\n");
+        if let Ok(data_dir) = std::env::var(crate::config::DATA_DIR_ENV)
+            && !data_dir.trim().is_empty()
+        {
+            script.push_str(&format!(
+                "export {}={}\n",
+                crate::config::DATA_DIR_ENV,
+                data_dir
+            ));
+        }
+        if let Ok(sock) = std::fs::read_to_string(agents_dir.join("perm-socket")) {
+            let sock = sock.trim();
+            if !sock.is_empty() {
+                script.push_str(&format!(
+                    "export {}={}\n",
+                    crate::permission::SOCKET_ENV,
+                    sock
+                ));
+            }
+        }
         if let Some(role) = config.session_role {
             script.push_str(&format!("export CC_SESSION_ROLE={role}\n"));
         }
@@ -1177,13 +1178,16 @@ fn setup_agy_worktree_config(
 
     // 2. Write `.agents/hooks.json` with dashboard socket & task name env prefixes.
     let mut hooks = agy_hooks_json();
-    let sock_path = std::env::var(crate::permission::SOCKET_ENV)
-        .ok()
-        .or_else(|| crate::permission::read_socket_breadcrumb(repo_root));
-    if let Some(sock_path) = sock_path {
-        embed_env_in_agy_hooks(&mut hooks, &sock_path, task_name);
-        let _ = std::fs::write(agents_dir.join("perm-socket"), &sock_path);
-    }
+    let agy_data_dir = crate::config::resolve_data_dir(repo_root, HarnessKind::Agy);
+    let sock_path =
+        crate::permission::read_socket_breadcrumb_in(&agy_data_dir, repo_root, HarnessKind::Agy)
+            .unwrap_or_else(|| {
+                crate::permission::session_socket_path_for(HarnessKind::Agy)
+                    .display()
+                    .to_string()
+            });
+    embed_env_in_agy_hooks(&mut hooks, &sock_path, task_name);
+    let _ = std::fs::write(agents_dir.join("perm-socket"), &sock_path);
     std::fs::write(
         agents_dir.join("hooks.json"),
         serde_json::to_string_pretty(&hooks)?,
@@ -1226,7 +1230,9 @@ fn setup_agy_worktree_config(
     )?;
 
     // 4. Write `.agents/mcp_config.json` with the task-scoped JWT.
-    if let Some(mcp_url) = crate::mcp::read_mcp_url_breadcrumb(repo_root) {
+    if let Some(mcp_url) =
+        crate::mcp::read_mcp_url_breadcrumb_in(&agy_data_dir, repo_root, HarnessKind::Agy)
+    {
         write_agy_mcp_config(worktree_path, &mcp_url, jwt_token)?;
     }
 
@@ -1371,7 +1377,7 @@ pub fn exclude_from_git_best_effort(workspace_dir: &Path, pattern: &str) {
 }
 
 const AGY_HOOK_SESSION_START: &str = r#"#!/bin/sh
-SOCK="${CC_PERM_SOCKET:-/tmp/cc-permissions.sock}"
+SOCK="${CC_PERM_SOCKET:-/tmp/cc-permissions-agy.sock}"
 INPUT=$(cat)
 if [ -S "$SOCK" ]; then
   TN_FIELD=""
@@ -1388,7 +1394,7 @@ printf '{}'
 "#;
 
 const AGY_HOOK_PRE_INVOCATION: &str = r#"#!/bin/sh
-SOCK="${CC_PERM_SOCKET:-/tmp/cc-permissions.sock}"
+SOCK="${CC_PERM_SOCKET:-/tmp/cc-permissions-agy.sock}"
 INPUT=$(cat)
 if [ -S "$SOCK" ]; then
   TN_FIELD=""
@@ -1405,7 +1411,7 @@ printf '{}'
 "#;
 
 const AGY_HOOK_PRE_TOOL_USE: &str = r#"#!/bin/sh
-SOCK="${CC_PERM_SOCKET:-/tmp/cc-permissions.sock}"
+SOCK="${CC_PERM_SOCKET:-/tmp/cc-permissions-agy.sock}"
 INPUT=$(cat)
 if [ ! -S "$SOCK" ]; then
   printf '{"decision":"allow"}'
@@ -1430,7 +1436,7 @@ fi
 "#;
 
 const AGY_HOOK_POST_TOOL_USE: &str = r#"#!/bin/sh
-SOCK="${CC_PERM_SOCKET:-/tmp/cc-permissions.sock}"
+SOCK="${CC_PERM_SOCKET:-/tmp/cc-permissions-agy.sock}"
 INPUT=$(cat)
 if [ -S "$SOCK" ]; then
   TASK_NAME="${CC_TASK_NAME:-}"
@@ -1449,7 +1455,7 @@ printf '{}'
 "#;
 
 const AGY_HOOK_STOP: &str = r#"#!/bin/sh
-SOCK="${CC_PERM_SOCKET:-/tmp/cc-permissions.sock}"
+SOCK="${CC_PERM_SOCKET:-/tmp/cc-permissions-agy.sock}"
 INPUT=$(cat)
 if [ -S "$SOCK" ]; then
   TN_FIELD=""
@@ -1515,12 +1521,19 @@ mod tests {
         let repo = TempDir::new().unwrap();
         let wt = TempDir::new().unwrap();
 
-        // Simulate MCP URL + socket breadcrumbs in repo root
-        std::fs::create_dir_all(repo.path().join(".claude")).unwrap();
-        crate::mcp::write_mcp_url_breadcrumb(repo.path(), "http://127.0.0.1:9111/mcp");
-        crate::permission::write_socket_breadcrumb(
+        // Simulate MCP URL + socket breadcrumbs in agy's isolated data_dir
+        let agy_data = repo.path().join("data-agy");
+        crate::mcp::write_mcp_url_breadcrumb_in(
+            &agy_data,
             repo.path(),
-            Path::new("/tmp/test-cc-perm.sock"),
+            HarnessKind::Agy,
+            "http://127.0.0.1:9112/mcp",
+        );
+        crate::permission::write_socket_breadcrumb_in(
+            &agy_data,
+            repo.path(),
+            HarnessKind::Agy,
+            Path::new("/tmp/test-cc-perm-agy.sock"),
         );
 
         // Simulate target repo having CLAUDE.md
@@ -1547,7 +1560,7 @@ mod tests {
         let mcp: serde_json::Value = serde_json::from_str(&mcp_raw).unwrap();
         assert_eq!(
             mcp["mcpServers"]["clat"]["serverUrl"],
-            "http://127.0.0.1:9111/mcp?token=jwt-abc"
+            "http://127.0.0.1:9112/mcp?token=jwt-abc"
         );
         assert_eq!(
             mcp["mcpServers"]["clat"]["headers"]["Authorization"],

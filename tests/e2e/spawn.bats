@@ -490,8 +490,19 @@ REQJSON
     jq -e '.altScreenMode == "never"' "$worktree/.agents/session-settings.json" > /dev/null
     jq -e '.trustedWorkspaces | length >= 1' "$worktree/.agents/session-settings.json" > /dev/null
 
-    # Launch script should invoke agy with --settings and -i
+    # Launch script should invoke agy with --settings and -i and pin CLAT_HARNESS=agy
     grep -q 'agy' "$worktree/.agents/launch.sh"
+    grep -q 'export CLAT_HARNESS=agy' "$worktree/.agents/launch.sh"
     grep -q -- '--settings .agents/session-settings.json' "$worktree/.agents/launch.sh"
     grep -q -- '-i ' "$worktree/.agents/launch.sh"
+
+    # Side-by-side isolation: agy tasks live in data-agy/cc.db and are invisible to claude list
+    [ -f "$PROJECT_DIR/data-agy/cc.db" ]
+    run clat --harness agy list
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"agy-test"* ]]
+
+    run clat list
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"agy-test"* ]]
 }

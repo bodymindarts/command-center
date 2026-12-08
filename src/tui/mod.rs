@@ -46,6 +46,7 @@ impl ProjectContext {
         skip_permissions: bool,
         harness: HarnessKind,
         project_root: std::path::PathBuf,
+        data_dir: std::path::PathBuf,
     ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let session = AssistantSession::new(
@@ -57,6 +58,7 @@ impl ProjectContext {
             skip_permissions,
             harness,
             project_root,
+            data_dir,
         );
         ProjectContext { session, cancel }
     }
@@ -107,6 +109,7 @@ async fn init_project_context<R: Runtime>(
         skip_permissions,
         app.default_harness(),
         app.project_root().to_path_buf(),
+        app.data_dir().to_path_buf(),
     )
 }
 
@@ -131,8 +134,11 @@ pub async fn run<R: Runtime>(
     app: Arc<ClatApp<R>>,
     resume_session: Option<&str>,
     caffeinate: bool,
+    no_telegram: bool,
 ) -> anyhow::Result<()> {
     let skip_permissions = app.skip_permissions();
+    let active_harness = app.default_harness();
+    let data_dir = app.data_dir().to_path_buf();
     let mut caffeinate_child = if caffeinate { spawn_caffeinate() } else { None };
 
     terminal::enable_raw_mode()?;
@@ -168,19 +174,28 @@ pub async fn run<R: Runtime>(
         mpsc::unbounded_channel::<(SessionKey, AssistantEvent)>();
 
     // ── Permission socket ──────────────────────────────────────────────
-    // Create the socket BEFORE spawning ExO/PM sessions so that:
-    // 1. CC_PERM_SOCKET is in the env when child processes are forked
-    // 2. The project root's settings.local.json has the correct socket path
-    let socket_path = crate::permission::session_socket_path();
+    // Create the per-harness socket BEFORE spawning ExO/PM sessions so that
+    // CC_PERM_SOCKET is in the env when child processes are forked and two
+    // side-by-side dashboards (Claude + Agy) never unlink each other's socket.
+    let socket_path = crate::permission::session_socket_path_for(active_harness);
     let _ = std::fs::remove_file(&socket_path);
     let listener = tokio::net::UnixListener::bind(&socket_path)?;
-    // SAFETY: called once at startup before spawning claude processes.
+    // SAFETY: called once at startup before spawning assistant processes.
     unsafe {
         std::env::set_var(crate::permission::SOCKET_ENV, &socket_path);
     }
-    crate::permission::write_socket_breadcrumb(app.project_root(), &socket_path);
+    crate::permission::write_socket_breadcrumb_in(
+        &data_dir,
+        app.project_root(),
+        active_harness,
+        &socket_path,
+    );
     if skip_permissions {
-        crate::permission::write_skip_permissions_breadcrumb(app.project_root());
+        crate::permission::write_skip_permissions_breadcrumb_in(
+            &data_dir,
+            app.project_root(),
+            active_harness,
+        );
     }
 
     let mut exo_session = AssistantSession::new(
@@ -190,8 +205,9 @@ pub async fn run<R: Runtime>(
         EXO_SYSTEM_PROMPT,
         assistant_tx.clone(),
         skip_permissions,
-        app.default_harness(),
+        active_harness,
         app.project_root().to_path_buf(),
+        data_dir.clone(),
     );
 
     // Project contexts: one per project, keyed by project ID
@@ -238,6 +254,7 @@ pub async fn run<R: Runtime>(
         });
     }
     // Spawn async hook listener task
+    let hooks_log_path = data_dir.join("hooks.log");
     tokio::spawn(async move {
         while !perm_cancel.load(Ordering::Relaxed) {
             let (stream, _) = match listener.accept().await {
@@ -247,6 +264,7 @@ pub async fn run<R: Runtime>(
 
             let hook_tx = hook_tx.clone();
             let perm_cancel = perm_cancel.clone();
+            let hooks_log_path = hooks_log_path.clone();
 
             // Handle each connection in its own task so slow reads don't
             // block accepting new connections.
@@ -260,11 +278,11 @@ pub async fn run<R: Runtime>(
                     .await
                     .is_ok()
                 {
-                    // Log every incoming hook message to data/hooks.log
+                    // Log every incoming hook message to <data_dir>/hooks.log
                     if let Ok(mut log) = std::fs::OpenOptions::new()
                         .create(true)
                         .append(true)
-                        .open("data/hooks.log")
+                        .open(&hooks_log_path)
                     {
                         use std::io::Write;
                         let ts = chrono::Local::now().format("%H:%M:%S%.3f");
@@ -286,17 +304,20 @@ pub async fn run<R: Runtime>(
     });
 
     // Optional Telegram bot for remote permission approval.
-    let (tg_tx, mut tg_rx) = if let (Ok(token), Ok(chat_id)) = (
-        std::env::var("TELEGRAM_BOT_TOKEN"),
-        std::env::var("TELEGRAM_CHAT_ID"),
-    ) {
+    // Avoid polling the same Telegram bot token from two side-by-side dashboards
+    // (which causes HTTP 409 Conflict): `agy` prefers `AGY_TELEGRAM_BOT_TOKEN` /
+    // `AGY_TELEGRAM_CHAT_ID`, and only falls back to `TELEGRAM_BOT_TOKEN` when
+    // no Claude dashboard is actively listening on `/tmp/cc-permissions.sock`.
+    let disable_telegram = no_telegram || std::env::var("CLAT_DISABLE_TELEGRAM").is_ok();
+    let (tg_tx, mut tg_rx) = if disable_telegram {
+        (None, None)
+    } else if let Some((token, chat_id)) = resolve_telegram_credentials(active_harness) {
         let (tx, rx) = telegram::start(token, chat_id, Arc::clone(&cancel));
         (Some(tx), Some(rx))
     } else {
         (None, None)
     };
 
-    let data_dir = app.project_root().join("data");
     let result = run_loop(
         &mut terminal,
         &mut state,
@@ -332,8 +353,12 @@ pub async fn run<R: Runtime>(
         }
     }
     let _ = std::fs::remove_file(&socket_path);
-    crate::permission::remove_socket_breadcrumb(app.project_root());
-    crate::permission::remove_skip_permissions_breadcrumb(app.project_root());
+    crate::permission::remove_socket_breadcrumb_in(&data_dir, app.project_root(), active_harness);
+    crate::permission::remove_skip_permissions_breadcrumb_in(
+        &data_dir,
+        app.project_root(),
+        active_harness,
+    );
 
     if let Some(ref mut child) = caffeinate_child {
         let _ = child.kill();
@@ -493,6 +518,34 @@ async fn run_loop<R: Runtime>(
         if state.should_quit() {
             return Ok(());
         }
+    }
+}
+
+/// Resolve Telegram credentials for the active harness.
+///
+/// For `Agy`, checks `AGY_TELEGRAM_BOT_TOKEN` + `AGY_TELEGRAM_CHAT_ID` first so
+/// a side-by-side `agy` dashboard can use a dedicated bot. If unset, falls back
+/// to `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` only when the Claude dashboard
+/// socket is not actively accepting connections (avoiding Telegram 409 Conflict).
+fn resolve_telegram_credentials(harness: HarnessKind) -> Option<(String, String)> {
+    if harness == HarnessKind::Agy {
+        if let (Ok(token), Ok(chat_id)) = (
+            std::env::var("AGY_TELEGRAM_BOT_TOKEN"),
+            std::env::var("AGY_TELEGRAM_CHAT_ID"),
+        ) {
+            return Some((token, chat_id));
+        }
+        let claude_sock = crate::permission::session_socket_path_for(HarnessKind::Claude);
+        if UnixStream::connect(&claude_sock).is_ok() {
+            return None;
+        }
+    }
+    match (
+        std::env::var("TELEGRAM_BOT_TOKEN"),
+        std::env::var("TELEGRAM_CHAT_ID"),
+    ) {
+        (Ok(token), Ok(chat_id)) => Some((token, chat_id)),
+        _ => None,
     }
 }
 

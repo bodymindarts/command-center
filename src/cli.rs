@@ -7,6 +7,11 @@ use crate::harness::HarnessKind;
 #[derive(Parser)]
 #[command(name = "clat", about = "clat: command line agent tool")]
 pub struct Cli {
+    /// Agent harness / isolated instance profile (`claude` uses data/, port 9111,
+    /// tmux session `exo`; `agy` uses data-agy/, port 9112, tmux session `exo-agy`).
+    #[arg(long, global = true, value_enum)]
+    pub harness: Option<HarnessKind>,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -49,10 +54,6 @@ pub enum Command {
         /// Bypass all permission checks for the spawned agent session
         #[arg(long)]
         dangerously_skip_permissions: bool,
-
-        /// Agent harness to drive this task (claude or agy)
-        #[arg(long, value_enum)]
-        harness: Option<HarnessKind>,
     },
 
     /// List tasks and their status
@@ -122,9 +123,9 @@ pub enum Command {
         #[arg(long)]
         dangerously_skip_permissions: bool,
 
-        /// Default agent harness for ExO, PMs, and spawned tasks (claude or agy)
-        #[arg(long, value_enum)]
-        harness: Option<HarnessKind>,
+        /// Disable Telegram bot polling for this dashboard instance
+        #[arg(long)]
+        no_telegram: bool,
     },
 
     /// Launch the ExO workspace (tmux + dashboard)
@@ -141,9 +142,9 @@ pub enum Command {
         #[arg(long)]
         dangerously_skip_permissions: bool,
 
-        /// Default agent harness for ExO, PMs, and spawned tasks (claude or agy)
-        #[arg(long, value_enum)]
-        harness: Option<HarnessKind>,
+        /// Disable Telegram bot polling for this dashboard instance
+        #[arg(long)]
+        no_telegram: bool,
     },
 
     /// Send a message to a running agent's tmux pane or a project PM

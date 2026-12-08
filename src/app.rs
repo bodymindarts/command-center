@@ -149,13 +149,16 @@ impl<R: Runtime> ClatApp<R> {
         skip_permissions: bool,
         harness_override: Option<HarnessKind>,
     ) -> anyhow::Result<Self> {
-        let paths = Paths::resolve()?;
+        let default_harness = harness_override
+            .or_else(crate::harness::read_harness_env)
+            .unwrap_or_default();
+        let paths = Paths::resolve_for(default_harness)?;
         paths.ensure_dirs()?;
         let store = Store::open(&paths.db_path).await?;
         let memory = {
             let config = agent_memory::config::Config {
-                memories_dir: paths.data_dir.join("memory"),
-                db_path: paths.data_dir.join("memory.db"),
+                memories_dir: paths.memory_dir.clone(),
+                db_path: paths.memory_db_path.clone(),
                 decay_half_life_days: agent_memory::config::Config::DEFAULT_HALF_LIFE_DAYS,
                 decay_min_strength: agent_memory::config::Config::DEFAULT_MIN_STRENGTH,
                 decay_enabled: true,
@@ -165,15 +168,15 @@ impl<R: Runtime> ClatApp<R> {
                 .await
                 .map_err(|e| anyhow::anyhow!("failed to initialize memory service: {e}"))?
         };
-        // If the CLI flag wasn't set, check whether the dashboard wrote a
+        // If the CLI flag wasn't set, check whether this instance's dashboard wrote a
         // breadcrumb — this lets `clat spawn` from a separate terminal
         // inherit the dashboard's --dangerously-skip-permissions.
-        let skip_permissions =
-            skip_permissions || crate::permission::read_skip_permissions_breadcrumb(&paths.root);
-        let default_harness = harness_override
-            .or_else(crate::harness::read_harness_env)
-            .or_else(|| crate::harness::read_harness_breadcrumb(&paths.root))
-            .unwrap_or_default();
+        let skip_permissions = skip_permissions
+            || crate::permission::read_skip_permissions_breadcrumb_in(
+                &paths.data_dir,
+                &paths.root,
+                default_harness,
+            );
         let jwt_signer = JwtSigner::load_or_create(&paths.data_dir.join("jwt-secret"))?;
         let mut harnesses: HashMap<HarnessKind, Arc<dyn Harness<R>>> = HashMap::new();
         harnesses.insert(HarnessKind::Claude, Arc::new(crate::harness::ClaudeHarness));
@@ -193,6 +196,10 @@ impl<R: Runtime> ClatApp<R> {
 
     pub fn default_harness(&self) -> HarnessKind {
         self.default_harness
+    }
+
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.paths.data_dir
     }
 
     pub fn watch(&self) -> &crate::watch::WatchService {
@@ -921,14 +928,25 @@ impl<R: Runtime> ClatApp<R> {
             };
             let content = format!("[from {sender} ({})] {message}", claims.role);
             if let Some(caller_project) = claims.project.as_deref() {
-                // Forward to project PM session via socket (mirrors cmd_project_send)
-                crate::permission::send_pm_message(self.project_root(), caller_project, &content)?;
+                // Forward to project PM session via this instance's socket (mirrors cmd_project_send)
+                crate::permission::send_pm_message(
+                    self.data_dir(),
+                    self.project_root(),
+                    self.default_harness,
+                    caller_project,
+                    &content,
+                )?;
                 Ok(AgentSendOutput::Pm {
                     project: caller_project.to_string(),
                 })
             } else {
-                // Forward to ExO session via socket (mirrors cmd_exo_send)
-                crate::permission::send_exo_message(self.project_root(), &content)?;
+                // Forward to ExO session via this instance's socket (mirrors cmd_exo_send)
+                crate::permission::send_exo_message(
+                    self.data_dir(),
+                    self.project_root(),
+                    self.default_harness,
+                    &content,
+                )?;
                 Ok(AgentSendOutput::Exo)
             }
         } else {
@@ -1275,6 +1293,8 @@ prompt = "noop prompt"
             data_dir: tmp.join("data"),
             db_path: tmp.join("data/cc.db"),
             db_backup_path: tmp.join("data/cc.db.bak"),
+            memory_dir: tmp.join("data/memory"),
+            memory_db_path: tmp.join("data/memory.db"),
         }
     }
 

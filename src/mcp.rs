@@ -1118,22 +1118,83 @@ impl<R: Runtime> ServerHandler for ClatMcpServer<R> {
 // Breadcrumb helpers
 // ---------------------------------------------------------------------------
 
+/// Environment variable overriding the MCP HTTP server URL for spawned agents.
+pub const MCP_URL_ENV: &str = "CLAT_MCP_URL";
+
+/// Environment variable overriding the MCP HTTP server port.
+pub const MCP_PORT_ENV: &str = "CLAT_MCP_PORT";
+
+/// Resolve the MCP HTTP port for the given harness (`CLAT_MCP_PORT` override,
+/// otherwise `9111` for Claude and `9112` for Agy so both can run side-by-side).
+pub fn mcp_port_for(harness: HarnessKind) -> u16 {
+    if let Ok(val) = std::env::var(MCP_PORT_ENV)
+        && let Ok(port) = val.trim().parse::<u16>()
+        && port > 0
+    {
+        return port;
+    }
+    match harness {
+        HarnessKind::Claude => 9111,
+        HarnessKind::Agy => 9112,
+    }
+}
+
 /// Breadcrumb file written by the dashboard so that CLI-spawned tasks
 /// can discover the MCP server URL.
 const MCP_URL_BREADCRUMB: &str = ".claude/mcp-url";
+const DATA_MCP_URL_BREADCRUMB: &str = "mcp-url";
 
-/// Write the MCP server URL to a breadcrumb file in the project root.
-pub fn write_mcp_url_breadcrumb(project_root: &std::path::Path, url: &str) {
-    let path = project_root.join(MCP_URL_BREADCRUMB);
-    let _ = std::fs::write(&path, url);
+/// Write the MCP server URL to the instance's `data_dir` (and `.claude/mcp-url`
+/// for Claude backwards compatibility).
+pub fn write_mcp_url_breadcrumb_in(
+    data_dir: &std::path::Path,
+    project_root: &std::path::Path,
+    harness: HarnessKind,
+    url: &str,
+) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(data_dir.join(DATA_MCP_URL_BREADCRUMB), url);
+    if harness == HarnessKind::Claude {
+        let _ = std::fs::write(project_root.join(MCP_URL_BREADCRUMB), url);
+    }
 }
 
-/// Remove the breadcrumb file on shutdown.
-pub fn remove_mcp_url_breadcrumb(project_root: &std::path::Path) {
-    let _ = std::fs::remove_file(project_root.join(MCP_URL_BREADCRUMB));
+/// Remove the MCP URL breadcrumb on shutdown.
+pub fn remove_mcp_url_breadcrumb_in(
+    data_dir: &std::path::Path,
+    project_root: &std::path::Path,
+    harness: HarnessKind,
+) {
+    let _ = std::fs::remove_file(data_dir.join(DATA_MCP_URL_BREADCRUMB));
+    if harness == HarnessKind::Claude {
+        let _ = std::fs::remove_file(project_root.join(MCP_URL_BREADCRUMB));
+    }
 }
 
-/// Read the MCP server URL from the breadcrumb file.
+/// Read the MCP server URL from env, instance `data_dir`, or (for Claude) `.claude/mcp-url`.
+pub fn read_mcp_url_breadcrumb_in(
+    data_dir: &std::path::Path,
+    project_root: &std::path::Path,
+    harness: HarnessKind,
+) -> Option<String> {
+    if let Ok(url) = std::env::var(MCP_URL_ENV)
+        && !url.trim().is_empty()
+    {
+        return Some(url);
+    }
+    if let Ok(s) = std::fs::read_to_string(data_dir.join(DATA_MCP_URL_BREADCRUMB)) {
+        let trimmed = s.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if harness == HarnessKind::Claude {
+        return read_mcp_url_breadcrumb(project_root);
+    }
+    None
+}
+
+/// Read the MCP server URL from the legacy Claude breadcrumb file.
 pub fn read_mcp_url_breadcrumb(project_root: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(project_root.join(MCP_URL_BREADCRUMB))
         .ok()

@@ -279,49 +279,128 @@ pub const TASK_NAME_ENV: &str = "CC_TASK_NAME";
 /// (which don't inherit the TUI's env) can discover the active socket.
 const SOCKET_BREADCRUMB: &str = ".claude/perm-socket";
 
-/// Write the active socket path to a breadcrumb file in the project root.
-pub fn write_socket_breadcrumb(project_root: &std::path::Path, sock: &std::path::Path) {
-    let path = project_root.join(SOCKET_BREADCRUMB);
-    let _ = std::fs::write(&path, sock.display().to_string());
+/// Per-instance socket breadcrumb inside `data_dir`.
+const DATA_SOCKET_BREADCRUMB: &str = "perm-socket";
+
+/// Write the active socket path to the instance's `data_dir` (and to
+/// `.claude/perm-socket` for Claude backwards compatibility).
+pub fn write_socket_breadcrumb_in(
+    data_dir: &std::path::Path,
+    project_root: &std::path::Path,
+    harness: crate::harness::HarnessKind,
+    sock: &std::path::Path,
+) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(
+        data_dir.join(DATA_SOCKET_BREADCRUMB),
+        sock.display().to_string(),
+    );
+    if harness == crate::harness::HarnessKind::Claude {
+        let _ = std::fs::write(
+            project_root.join(SOCKET_BREADCRUMB),
+            sock.display().to_string(),
+        );
+    }
 }
 
-/// Remove the breadcrumb file on shutdown.
-pub fn remove_socket_breadcrumb(project_root: &std::path::Path) {
-    let _ = std::fs::remove_file(project_root.join(SOCKET_BREADCRUMB));
+/// Remove the socket breadcrumb on shutdown.
+pub fn remove_socket_breadcrumb_in(
+    data_dir: &std::path::Path,
+    project_root: &std::path::Path,
+    harness: crate::harness::HarnessKind,
+) {
+    let _ = std::fs::remove_file(data_dir.join(DATA_SOCKET_BREADCRUMB));
+    if harness == crate::harness::HarnessKind::Claude {
+        let _ = std::fs::remove_file(project_root.join(SOCKET_BREADCRUMB));
+    }
 }
 
-/// Read the socket path from the breadcrumb file.
+/// Read the socket path from env, instance `data_dir`, or (for Claude) `.claude/perm-socket`.
+pub fn read_socket_breadcrumb_in(
+    data_dir: &std::path::Path,
+    project_root: &std::path::Path,
+    harness: crate::harness::HarnessKind,
+) -> Option<String> {
+    if let Ok(sock) = std::env::var(SOCKET_ENV)
+        && !sock.trim().is_empty()
+    {
+        return Some(sock);
+    }
+    if let Ok(s) = std::fs::read_to_string(data_dir.join(DATA_SOCKET_BREADCRUMB)) {
+        let trimmed = s.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if harness == crate::harness::HarnessKind::Claude {
+        return read_socket_breadcrumb(project_root);
+    }
+    None
+}
+
+/// Read the socket path from the legacy Claude breadcrumb file.
 pub fn read_socket_breadcrumb(project_root: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(project_root.join(SOCKET_BREADCRUMB)).ok()
+    std::fs::read_to_string(project_root.join(SOCKET_BREADCRUMB))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Breadcrumb file written by the dashboard so that CLI-spawned tasks
 /// inherit `--dangerously-skip-permissions` without the user re-passing the flag.
 const SKIP_PERMS_BREADCRUMB: &str = ".claude/skip-permissions";
+const DATA_SKIP_PERMS_BREADCRUMB: &str = "skip-permissions";
 
 /// Write the skip-permissions breadcrumb when the dashboard starts with the flag.
-pub fn write_skip_permissions_breadcrumb(project_root: &std::path::Path) {
-    let path = project_root.join(SKIP_PERMS_BREADCRUMB);
-    let _ = std::fs::write(&path, "1");
+pub fn write_skip_permissions_breadcrumb_in(
+    data_dir: &std::path::Path,
+    project_root: &std::path::Path,
+    harness: crate::harness::HarnessKind,
+) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(data_dir.join(DATA_SKIP_PERMS_BREADCRUMB), "1");
+    if harness == crate::harness::HarnessKind::Claude {
+        let _ = std::fs::write(project_root.join(SKIP_PERMS_BREADCRUMB), "1");
+    }
 }
 
 /// Remove the skip-permissions breadcrumb on shutdown.
-pub fn remove_skip_permissions_breadcrumb(project_root: &std::path::Path) {
-    let _ = std::fs::remove_file(project_root.join(SKIP_PERMS_BREADCRUMB));
+pub fn remove_skip_permissions_breadcrumb_in(
+    data_dir: &std::path::Path,
+    project_root: &std::path::Path,
+    harness: crate::harness::HarnessKind,
+) {
+    let _ = std::fs::remove_file(data_dir.join(DATA_SKIP_PERMS_BREADCRUMB));
+    if harness == crate::harness::HarnessKind::Claude {
+        let _ = std::fs::remove_file(project_root.join(SKIP_PERMS_BREADCRUMB));
+    }
 }
 
-/// Check whether the dashboard was started with `--dangerously-skip-permissions`.
-pub fn read_skip_permissions_breadcrumb(project_root: &std::path::Path) -> bool {
-    project_root.join(SKIP_PERMS_BREADCRUMB).exists()
+/// Check whether the instance's dashboard was started with `--dangerously-skip-permissions`.
+pub fn read_skip_permissions_breadcrumb_in(
+    data_dir: &std::path::Path,
+    project_root: &std::path::Path,
+    harness: crate::harness::HarnessKind,
+) -> bool {
+    if data_dir.join(DATA_SKIP_PERMS_BREADCRUMB).exists() {
+        return true;
+    }
+    harness == crate::harness::HarnessKind::Claude
+        && project_root.join(SKIP_PERMS_BREADCRUMB).exists()
 }
 
-/// Stable socket path for the dashboard.
-/// Uses `/tmp` directly instead of `$TMPDIR` because inside `nix develop`
-/// TMPDIR points to a nested path (e.g. `/tmp/nix-shell.xxx/nix-shell.yyy/`)
-/// that changes on every new shell session, breaking hooks in existing tasks.
-/// Only one dashboard runs at a time, so a fixed name is fine.
+/// Stable socket path for a dashboard instance, isolated per harness so Claude
+/// and `agy` dashboards can run side-by-side without unlinking each other.
+pub fn session_socket_path_for(harness: crate::harness::HarnessKind) -> PathBuf {
+    match harness {
+        crate::harness::HarnessKind::Claude => PathBuf::from("/tmp/cc-permissions.sock"),
+        crate::harness::HarnessKind::Agy => PathBuf::from("/tmp/cc-permissions-agy.sock"),
+    }
+}
+
+/// Default Claude socket path (preserved for legacy fallback).
 pub fn session_socket_path() -> PathBuf {
-    PathBuf::from("/tmp/cc-permissions.sock")
+    session_socket_path_for(crate::harness::HarnessKind::Claude)
 }
 
 pub fn make_response_json(
@@ -521,15 +600,17 @@ pub fn gate_request() -> anyhow::Result<()> {
     }
 }
 
-/// Send a message to a project's PM session via the dashboard socket.
+/// Send a message to a project's PM session via the instance's dashboard socket.
 pub fn send_pm_message(
+    data_dir: &std::path::Path,
     project_root: &std::path::Path,
+    harness: crate::harness::HarnessKind,
     project: &str,
     message: &str,
 ) -> anyhow::Result<()> {
-    let sock = read_socket_breadcrumb(project_root)
+    let sock = read_socket_breadcrumb_in(data_dir, project_root, harness)
         .map(PathBuf::from)
-        .unwrap_or_else(session_socket_path);
+        .unwrap_or_else(|| session_socket_path_for(harness));
 
     let payload = serde_json::json!({
         "_pm_message": true,
@@ -559,11 +640,16 @@ pub fn send_pm_message(
     Ok(())
 }
 
-/// Send a message to the ExO session via the dashboard socket.
-pub fn send_exo_message(project_root: &std::path::Path, message: &str) -> anyhow::Result<()> {
-    let sock = read_socket_breadcrumb(project_root)
+/// Send a message to the ExO session via the instance's dashboard socket.
+pub fn send_exo_message(
+    data_dir: &std::path::Path,
+    project_root: &std::path::Path,
+    harness: crate::harness::HarnessKind,
+    message: &str,
+) -> anyhow::Result<()> {
+    let sock = read_socket_breadcrumb_in(data_dir, project_root, harness)
         .map(PathBuf::from)
-        .unwrap_or_else(session_socket_path);
+        .unwrap_or_else(|| session_socket_path_for(harness));
 
     let payload = serde_json::json!({
         "_exo_message": true,

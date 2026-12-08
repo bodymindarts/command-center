@@ -174,6 +174,7 @@ pub struct AssistantSession {
     skip_permissions: bool,
     harness: HarnessKind,
     project_root: PathBuf,
+    data_dir: PathBuf,
 }
 
 impl AssistantSession {
@@ -190,6 +191,7 @@ impl AssistantSession {
         skip_permissions: bool,
         harness: HarnessKind,
         project_root: PathBuf,
+        data_dir: PathBuf,
     ) -> Self {
         let mut session = AssistantSession {
             stdin: None,
@@ -202,6 +204,7 @@ impl AssistantSession {
             skip_permissions,
             harness,
             project_root,
+            data_dir,
         };
         session.spawn_process(session_id.is_some());
         session
@@ -262,6 +265,8 @@ impl AssistantSession {
         cmd.args(&args)
             .env_remove("CLAUDECODE")
             .env("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1")
+            .env(crate::harness::HARNESS_ENV, self.harness.to_string())
+            .env(crate::config::DATA_DIR_ENV, &self.data_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -384,6 +389,8 @@ impl AssistantSession {
         let mut cmd = Command::new("agy");
         cmd.args(&args)
             .current_dir(&self.project_root)
+            .env(crate::harness::HARNESS_ENV, self.harness.to_string())
+            .env(crate::config::DATA_DIR_ENV, &self.data_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
