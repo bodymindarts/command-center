@@ -997,6 +997,20 @@ const EAGER_CLAT_MCP_TOOLS: &[&str] = &[
     "get_memory",
 ];
 
+/// Built-in Antigravity tools granted to generated custom agents (`clat-exo`,
+/// `clat-pm-*`, `clat-task`). In `agy`, omitting `tools` from `agent.md`
+/// frontmatter restricts the agent to a small read-only default set (without
+/// `run_command`, `edit_file`, `write_file`, or `search_web`).
+const AGY_AGENT_TOOLS: &[&str] = &[
+    "read_file",
+    "edit_file",
+    "write_file",
+    "run_command",
+    "manage_task",
+    "search_web",
+    "ask_question",
+];
+
 /// Write a workspace custom agent definition to `<dir>/.agents/agents/<name>/agent.md`.
 pub fn write_agy_agent_file(
     workspace_dir: &Path,
@@ -1007,8 +1021,13 @@ pub fn write_agy_agent_file(
     let agent_dir = workspace_dir.join(".agents").join("agents").join(name);
     std::fs::create_dir_all(&agent_dir)?;
     let path = agent_dir.join("agent.md");
+    let tools_yaml = AGY_AGENT_TOOLS
+        .iter()
+        .map(|t| format!("  - {t}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let content = format!(
-        "---\nname: {name}\ndescription: {description}\nmainAgent: true\nsubagent: false\n---\n\n{system_prompt}\n"
+        "---\nname: {name}\ndescription: {description}\nmainAgent: true\nsubagent: false\ntools:\n{tools_yaml}\n---\n\n{system_prompt}\n"
     );
     std::fs::write(&path, content)?;
     Ok(path)
@@ -1589,6 +1608,14 @@ mod tests {
         let policy = AgyPolicy::load(wt.path()).unwrap();
         assert!(policy.allowed_mcp_servers.contains(&"clat".to_string()));
         assert!(policy.allows_command("git status", wt.path()));
+
+        // Custom agent file grants full native toolset (including run_command & edit_file)
+        let agent_md = write_agy_agent_file(wt.path(), "clat-task", "Task", "Prompt").unwrap();
+        let agent_raw = std::fs::read_to_string(agent_md).unwrap();
+        assert!(agent_raw.contains("  - run_command"));
+        assert!(agent_raw.contains("  - edit_file"));
+        assert!(agent_raw.contains("  - write_file"));
+        assert!(agent_raw.contains("  - ask_question"));
 
         // CLAUDE.md bridge rule
         let rule = std::fs::read_to_string(wt.path().join(".agents/rules/claude-md.md")).unwrap();

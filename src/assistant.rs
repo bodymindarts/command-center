@@ -394,6 +394,20 @@ impl AssistantSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        let project_bin = self.project_root.join("bin");
+        if project_bin.is_dir() {
+            let current_path = std::env::var("PATH").unwrap_or_default();
+            let bin_str = project_bin.display().to_string();
+            let already_first = current_path.split(':').next() == Some(bin_str.as_str());
+            if !already_first {
+                let new_path = if current_path.is_empty() {
+                    bin_str
+                } else {
+                    format!("{bin_str}:{current_path}")
+                };
+                cmd.env("PATH", new_path);
+            }
+        }
         if std::path::Path::new("/bin/zsh").exists() {
             cmd.env("SHELL", "/bin/zsh");
         }
