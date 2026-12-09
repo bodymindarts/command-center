@@ -7,8 +7,8 @@ use tokio::sync::mpsc;
 
 use crate::app::ClatApp;
 use crate::assistant::{AssistantEvent, AssistantSession, SessionKey};
-use crate::permission::{HookEvent, PermissionRequest};
-use crate::primitives::{ChatId, MessageRole, ProjectId, TaskName};
+use crate::permission::{HookEvent, HookProtocol, PermissionRequest};
+use crate::primitives::{ChatId, ClaudeSessionId, MessageRole, ProjectId, TaskName};
 use crate::runtime::Runtime;
 
 use super::ProjectContext;
@@ -48,6 +48,12 @@ fn log_tool_event(state: &ScreenState, event: &ToolEvent<'_>, data_dir: &std::pa
             .and_then(|v| v.get("command"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
+    } else if event.tool_name == "run_command" {
+        event
+            .tool_input
+            .and_then(|v| v.get("CommandLine"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
     } else {
         None
     };
@@ -73,32 +79,47 @@ fn log_tool_event(state: &ScreenState, event: &ToolEvent<'_>, data_dir: &std::pa
 
 pub(super) fn write_response_to_stream(
     mut stream: UnixStream,
+    protocol: HookProtocol,
     allow: bool,
     permission_suggestions: Option<&[serde_json::Value]>,
 ) -> std::io::Result<()> {
     use std::io::Write;
-    let response = crate::permission::make_response_json(allow, None, permission_suggestions);
+    let response =
+        crate::permission::make_response_json_for(protocol, allow, None, permission_suggestions);
     stream.write_all(response.as_bytes())?;
     stream.flush()
 }
 
-fn write_response_with_message(
+fn write_response_with_reason(
     mut stream: UnixStream,
+    protocol: HookProtocol,
     allow: bool,
-    message: &str,
+    reason: &str,
 ) -> std::io::Result<()> {
     use std::io::Write;
-    let response = crate::permission::make_response_json(allow, Some(message), None);
+    let response = crate::permission::make_response_json_for(protocol, allow, Some(reason), None);
     stream.write_all(response.as_bytes())?;
     stream.flush()
 }
 
-/// Write the PermissionRequest response. Consumes the resolved struct.
-fn write_resolved_response(resolved: ResolvedPermission) {
-    let _ = write_response_to_stream(resolved.stream, resolved.allow, None);
+fn write_askuser_response(
+    mut stream: UnixStream,
+    protocol: HookProtocol,
+    answer: &str,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let response = crate::permission::make_askuser_response_json(protocol, answer);
+    stream.write_all(response.as_bytes())?;
+    stream.flush()
 }
 
-/// Extract the first question and its options from an AskUserQuestion tool_input.
+/// Write the PermissionRequest/PreToolUse response. Consumes the resolved struct.
+fn write_resolved_response(resolved: ResolvedPermission) {
+    let _ = write_response_to_stream(resolved.stream, resolved.protocol, resolved.allow, None);
+}
+
+/// Extract the first question and its options from an `AskUserQuestion` (Claude)
+/// or `ask_question` (`agy`) tool_input.
 fn parse_ask_user_options(
     tool_input: Option<&serde_json::Value>,
 ) -> Option<(String, Vec<(String, String)>)> {
@@ -110,6 +131,11 @@ fn parse_ask_user_options(
     let parsed: Vec<(String, String)> = options
         .iter()
         .filter_map(|opt| {
+            // `agy` `ask_question` uses plain strings for options.
+            if let Some(s) = opt.as_str() {
+                return Some((s.to_string(), String::new()));
+            }
+            // Claude Code `AskUserQuestion` uses `{label, description}` objects.
             let label = opt.get("label")?.as_str()?.to_string();
             let desc = opt
                 .get("description")
@@ -128,6 +154,9 @@ fn parse_ask_user_options(
 /// Info returned from a resolved permission — enough to write the response.
 struct ResolvedPermission {
     stream: UnixStream,
+    protocol: HookProtocol,
+    task_name: TaskName,
+    trust_key: Option<String>,
     allow: bool,
     permission_suggestions: Vec<serde_json::Value>,
     perm_id: u64,
@@ -139,6 +168,9 @@ fn resolve_permission(state: &mut ScreenState, allow: bool) -> Option<ResolvedPe
     let perm = state.permissions.take(&perm_key)?;
     Some(ResolvedPermission {
         stream: perm.stream,
+        protocol: perm.protocol,
+        task_name: perm.task_name,
+        trust_key: perm.trust_key,
         allow,
         permission_suggestions: perm.permission_suggestions,
         perm_id: perm.perm_id,
@@ -262,8 +294,14 @@ pub(super) async fn handle_global_keys<R: Runtime>(
     {
         if let Some(resolved) = resolve_permission(state, true) {
             let perm_id = resolved.perm_id;
+            if let Some(trust_key) = resolved.trust_key {
+                state
+                    .permissions
+                    .add_trusted_rule(&resolved.task_name, trust_key);
+            }
             let _ = write_response_to_stream(
                 resolved.stream,
+                resolved.protocol,
                 resolved.allow,
                 Some(&resolved.permission_suggestions),
             );
@@ -383,7 +421,7 @@ fn handle_askuser_select(
             let label = perm.askuser_options[idx].0.clone();
             let perm_id = perm.perm_id;
             if let Some(perm) = state.permissions.take(&perm_key) {
-                let _ = write_response_with_message(perm.stream, true, &label);
+                let _ = write_askuser_response(perm.stream, perm.protocol, &label);
                 notify_tg_resolved(tg_tx, perm_id, &format!("✅ Selected: {label}"));
             }
         }
@@ -925,7 +963,7 @@ async fn handle_session_event<R: Runtime>(
             }
         }
         AssistantEvent::ProcessExited => {
-            let label = if project_id.is_none() { "Claude" } else { "PM" };
+            let label = if project_id.is_none() { "ExO" } else { "PM" };
             ps.mark_process_exited(label);
             session.mark_exited();
         }
@@ -984,6 +1022,44 @@ pub(super) async fn dispatch_hook_event<R: Runtime>(
         } => {
             handle_hook_active(state, &cwd, task_name_hint.as_deref(), tg_tx);
         }
+        HookEvent::SessionStart {
+            cwd,
+            task_name_hint,
+            conversation_id,
+        } => {
+            if let Ok(sid) = conversation_id.parse::<ClaudeSessionId>() {
+                let task_name = state.task_name_for_cwd_or_hint(
+                    &cwd,
+                    task_name_hint.as_deref(),
+                    TaskName::from(EXO_PERM_KEY.to_string()),
+                );
+                if task_name.as_str() != EXO_PERM_KEY {
+                    let _ = app
+                        .update_task_session_id_by_name(task_name.as_str(), sid)
+                        .await;
+                }
+            }
+            drop(stream);
+        }
+        HookEvent::PreInvocation {
+            cwd,
+            task_name_hint,
+        } => {
+            handle_hook_active(state, &cwd, task_name_hint.as_deref(), tg_tx);
+            drop(stream);
+        }
+        HookEvent::AgyPreToolUse(request) => {
+            handle_agy_pretool(
+                state,
+                stream,
+                request,
+                app.skip_permissions(),
+                tg_tx,
+                &mut tg_perm.ids,
+                &mut tg_perm.counter,
+                data_dir,
+            );
+        }
         HookEvent::Permission(request) => {
             handle_hook_permission(
                 state,
@@ -1025,9 +1101,12 @@ pub(super) async fn dispatch_hook_event<R: Runtime>(
         HookEvent::Stop {
             cwd,
             task_name_hint,
+            fully_idle,
             ..
         } => {
-            handle_hook_idle(state, &cwd, task_name_hint.as_deref(), tg_tx);
+            if fully_idle {
+                handle_hook_idle(state, &cwd, task_name_hint.as_deref(), tg_tx);
+            }
             drop(stream);
         }
         HookEvent::PmMessage { project, message } => {
@@ -1048,7 +1127,7 @@ fn handle_hook_resolved(
     tg_perm_ids: &mut HashSet<u64>,
 ) {
     if let Some(perm) = state.resolve_permission(cwd, task_name_hint) {
-        let _ = write_response_to_stream(perm.stream, false, None);
+        let _ = write_response_to_stream(perm.stream, perm.protocol, false, None);
         if tg_perm_ids.remove(&perm.perm_id) {
             notify_tg_resolved(tg_tx, perm.perm_id, "✅ Resolved in pane");
         }
@@ -1262,6 +1341,212 @@ async fn handle_hook_exo_message<R: Runtime>(
     let _ = write!(&stream, "{resp}");
 }
 
+/// Handle an `agy` `PreToolUse` hook event.
+///
+/// Unlike Claude Code (which separates `PreToolUse` from `PermissionRequest`),
+/// `agy` fires `PreToolUse` on every tool call before its permission engine.
+/// We fast-path allowed operations immediately (`{"decision":"auto_approve"}`),
+/// block skill-denied tools (`{"decision":"deny"}`), and queue everything else
+/// in the dashboard + Telegram approval UI.
+#[allow(clippy::too_many_arguments)]
+fn handle_agy_pretool(
+    state: &mut ScreenState,
+    stream: UnixStream,
+    req: PermissionRequest,
+    global_skip_permissions: bool,
+    tg_tx: Option<&mpsc::UnboundedSender<telegram::TgOutbound>>,
+    tg_perm_ids: &mut HashSet<u64>,
+    perm_id_counter: &mut u64,
+    data_dir: &std::path::Path,
+) {
+    let hint = req.task_name_hint.as_deref();
+    let task_name =
+        state.task_name_for_cwd_or_hint(&req.cwd, hint, TaskName::from(EXO_PERM_KEY.to_string()));
+    state.mark_task_active_by_name(&task_name);
+
+    let worktree_root = state.work_dir_for_cwd(&req.cwd, hint);
+    let policy = worktree_root
+        .as_deref()
+        .and_then(|wd| crate::compound_bash::AgyPolicy::load(std::path::Path::new(wd)))
+        .unwrap_or_default();
+
+    // 1. Unrestricted mode (`--dangerously-skip-permissions`)
+    if global_skip_permissions || policy.skip_permissions {
+        let _ = write_response_to_stream(stream, HookProtocol::Agy, true, None);
+        return;
+    }
+
+    // 2. Explicit skill-level deny list (e.g. write_file/edit_file for read-only skills)
+    if policy.denied_tools.iter().any(|t| t == &req.tool_name) {
+        log_tool_event(
+            state,
+            &ToolEvent {
+                cwd: &req.cwd,
+                task_name_hint: hint,
+                tool_name: &req.tool_name,
+                tool_input: req.tool_input.as_ref(),
+                outcome: "denied",
+                auto_approved: Some(false),
+                hook: Some("PreToolUse"),
+            },
+            data_dir,
+        );
+        let _ = write_response_with_reason(
+            stream,
+            HookProtocol::Agy,
+            false,
+            &format!("Tool '{}' is denied by this skill's policy.", req.tool_name),
+        );
+        return;
+    }
+
+    // 3. Always-safe internal `agy` orchestration/status tools
+    const SAFE_AGY_TOOLS: &[&str] = &[
+        "update_steps",
+        "list_resources",
+        "read_resource",
+        "manage_task",
+        "command_status",
+        "wait",
+        "wait_5_seconds",
+        "finish",
+        "list_permissions",
+        "manage_inbox",
+    ];
+    if SAFE_AGY_TOOLS.contains(&req.tool_name.as_str()) {
+        let _ = write_response_to_stream(stream, HookProtocol::Agy, true, None);
+        return;
+    }
+
+    // 4. Worktree-scope auto-approval for file-targeting tools
+    const AGY_FILE_TOOLS: &[&str] = &[
+        "read_file",
+        "edit_file",
+        "write_file",
+        "view_file",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "sed_file",
+        "list_dir",
+        "find_by_name",
+        "grep_search",
+    ];
+    if AGY_FILE_TOOLS.contains(&req.tool_name.as_str()) {
+        let target = req
+            .tool_input
+            .as_ref()
+            .and_then(|input| crate::permission::worktree_scope_target(&req.tool_name, input));
+        let scope_root = worktree_root.as_deref().unwrap_or(&req.cwd);
+        let is_outside = target
+            .as_deref()
+            .map(|t| crate::permission::is_outside_worktree(scope_root, t))
+            .unwrap_or(false);
+        if !is_outside {
+            log_tool_event(
+                state,
+                &ToolEvent {
+                    cwd: &req.cwd,
+                    task_name_hint: hint,
+                    tool_name: &req.tool_name,
+                    tool_input: req.tool_input.as_ref(),
+                    outcome: "auto_approved",
+                    auto_approved: Some(true),
+                    hook: Some("PreToolUse"),
+                },
+                data_dir,
+            );
+            let _ = write_response_to_stream(stream, HookProtocol::Agy, true, None);
+            return;
+        }
+    }
+
+    // 5. Skill-allowed tools & MCP servers
+    if policy.allowed_tools.iter().any(|t| t == &req.tool_name)
+        || policy.allows_mcp_call(&req.tool_name, req.tool_input.as_ref())
+    {
+        log_tool_event(
+            state,
+            &ToolEvent {
+                cwd: &req.cwd,
+                task_name_hint: hint,
+                tool_name: &req.tool_name,
+                tool_input: req.tool_input.as_ref(),
+                outcome: "auto_approved",
+                auto_approved: Some(true),
+                hook: Some("PreToolUse"),
+            },
+            data_dir,
+        );
+        let _ = write_response_to_stream(stream, HookProtocol::Agy, true, None);
+        return;
+    }
+
+    // 6. Allowed shell commands (`run_command`)
+    if req.tool_name == "run_command" {
+        let command = req
+            .tool_input
+            .as_ref()
+            .and_then(|v| v.get("CommandLine"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let wt = worktree_root
+            .as_deref()
+            .map(std::path::Path::new)
+            .unwrap_or_else(|| std::path::Path::new(&req.cwd));
+        if !command.is_empty() && policy.allows_command(command, wt) {
+            log_tool_event(
+                state,
+                &ToolEvent {
+                    cwd: &req.cwd,
+                    task_name_hint: hint,
+                    tool_name: &req.tool_name,
+                    tool_input: req.tool_input.as_ref(),
+                    outcome: "auto_approved",
+                    auto_approved: Some(true),
+                    hook: Some("PreToolUse"),
+                },
+                data_dir,
+            );
+            let _ = write_response_to_stream(stream, HookProtocol::Agy, true, None);
+            return;
+        }
+    }
+
+    // 7. Session-trusted rules (granted via Ctrl+T / Telegram Trust)
+    let trust_key = crate::permission::agy_trust_key(&req.tool_name, req.tool_input.as_ref());
+    if state.permissions.is_trusted(&task_name, &trust_key) {
+        log_tool_event(
+            state,
+            &ToolEvent {
+                cwd: &req.cwd,
+                task_name_hint: hint,
+                tool_name: &req.tool_name,
+                tool_input: req.tool_input.as_ref(),
+                outcome: "auto_approved",
+                auto_approved: Some(true),
+                hook: Some("PreToolUse"),
+            },
+            data_dir,
+        );
+        let _ = write_response_to_stream(stream, HookProtocol::Agy, true, None);
+        return;
+    }
+
+    // 8. Queue for operator approval in TUI + Telegram (including `ask_question`)
+    enqueue_pending_permission(
+        state,
+        stream,
+        req,
+        task_name,
+        Some(trust_key),
+        tg_tx,
+        tg_perm_ids,
+        perm_id_counter,
+        data_dir,
+    );
+}
+
 fn handle_hook_permission(
     state: &mut ScreenState,
     stream: UnixStream,
@@ -1310,7 +1595,7 @@ fn handle_hook_permission(
                 },
                 data_dir,
             );
-            let _ = write_response_to_stream(stream, true, None);
+            let _ = write_response_to_stream(stream, req.protocol, true, None);
             return;
         }
     }
@@ -1334,7 +1619,7 @@ fn handle_hook_permission(
                 },
                 data_dir,
             );
-            let _ = write_response_to_stream(stream, true, None);
+            let _ = write_response_to_stream(stream, req.protocol, true, None);
             return;
         }
     }
@@ -1369,11 +1654,43 @@ fn handle_hook_permission(
                     },
                     data_dir,
                 );
-                let _ = write_response_to_stream(stream, true, None);
+                let _ = write_response_to_stream(stream, req.protocol, true, None);
                 return;
             }
         }
     }
+
+    enqueue_pending_permission(
+        state,
+        stream,
+        req,
+        task_name,
+        None,
+        tg_tx,
+        tg_perm_ids,
+        perm_id_counter,
+        data_dir,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_pending_permission(
+    state: &mut ScreenState,
+    stream: UnixStream,
+    req: PermissionRequest,
+    task_name: TaskName,
+    trust_key: Option<String>,
+    tg_tx: Option<&mpsc::UnboundedSender<telegram::TgOutbound>>,
+    tg_perm_ids: &mut HashSet<u64>,
+    perm_id_counter: &mut u64,
+    data_dir: &std::path::Path,
+) {
+    let hint = req.task_name_hint.as_deref();
+    let hook_label = match req.protocol {
+        HookProtocol::Claude => "PermissionRequest",
+        HookProtocol::Agy => "PreToolUse",
+    };
+    let is_askuser_tool = matches!(req.tool_name.as_str(), "AskUserQuestion" | "ask_question");
 
     // Log the incoming permission request immediately.
     log_tool_event(
@@ -1385,14 +1702,14 @@ fn handle_hook_permission(
             tool_input: req.tool_input.as_ref(),
             outcome: "pending",
             auto_approved: None,
-            hook: Some("PermissionRequest"),
+            hook: Some(hook_label),
         },
         data_dir,
     );
     *perm_id_counter += 1;
     let perm_id = *perm_id_counter;
     if let Some(tx) = tg_tx {
-        if req.tool_name == "AskUserQuestion"
+        if is_askuser_tool
             && let Some((question, options)) = parse_ask_user_options(req.tool_input.as_ref())
         {
             if let Err(e) = tx.send(telegram::TgOutbound::NewQuestion {
@@ -1417,7 +1734,7 @@ fn handle_hook_permission(
         }
         tg_perm_ids.insert(perm_id);
     }
-    let (askuser_question, askuser_options) = if req.tool_name == "AskUserQuestion"
+    let (askuser_question, askuser_options) = if is_askuser_tool
         && let Some((q, opts)) = parse_ask_user_options(req.tool_input.as_ref())
     {
         (Some(q), opts)
@@ -1433,6 +1750,8 @@ fn handle_hook_permission(
         permission_suggestions: req.permission_suggestions,
         askuser_question,
         askuser_options,
+        protocol: req.protocol,
+        trust_key,
     };
     state.permissions.add(perm);
 }
@@ -1460,11 +1779,19 @@ pub(super) async fn dispatch_telegram_event<R: Runtime>(
             {
                 let allow = !matches!(action, telegram::PermAction::Deny);
                 let suggestions = if matches!(action, telegram::PermAction::Trust) {
+                    if let Some(trust_key) = perm.trust_key {
+                        state.permissions.add_trusted_rule(&name, trust_key);
+                    }
                     Some(perm.permission_suggestions.clone())
                 } else {
                     None
                 };
-                let _ = write_response_to_stream(perm.stream, allow, suggestions.as_deref());
+                let _ = write_response_to_stream(
+                    perm.stream,
+                    perm.protocol,
+                    allow,
+                    suggestions.as_deref(),
+                );
             }
         }
         telegram::TgInbound::QuestionAnswer { perm_id, answer } => {
@@ -1480,7 +1807,7 @@ pub(super) async fn dispatch_telegram_event<R: Runtime>(
                     .is_some_and(|front| front.perm_id == perm_id)
                 && let Some(perm) = state.permissions.take(&name)
             {
-                let _ = write_response_with_message(perm.stream, true, &answer);
+                let _ = write_askuser_response(perm.stream, perm.protocol, &answer);
             }
         }
         telegram::TgInbound::ExoMessage { text } => {
@@ -1551,7 +1878,7 @@ pub(super) async fn tick_refresh<R: Runtime>(
     state.update_global_task_mappings(projects_map, work_dirs, skills_map);
     for perm in state.permissions.drain_stale(&all_running_names) {
         notify_tg_resolved(tg_tx, perm.perm_id, "⚪ Expired (task ended)");
-        let _ = write_response_to_stream(perm.stream, false, None);
+        let _ = write_response_to_stream(perm.stream, perm.protocol, false, None);
     }
     let active = state.active_state_mut();
     active.task_list.update_window_numbers(app.window_numbers());

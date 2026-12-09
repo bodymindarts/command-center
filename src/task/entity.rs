@@ -49,6 +49,11 @@ pub enum TaskEvent {
     Moved {
         project_id: Option<ProjectId>,
     },
+    /// Updates the harness-assigned session/conversation ID after launch
+    /// (used by harnesses like `agy` that generate conversation IDs on startup).
+    SessionIdUpdated {
+        session_id: ClaudeSessionId,
+    },
     Deleted,
 }
 
@@ -175,6 +180,9 @@ impl TryFromEvents<TaskEvent> for Task {
                 }
                 TaskEvent::Moved { project_id } => {
                     builder = builder.project_id(*project_id);
+                }
+                TaskEvent::SessionIdUpdated { session_id } => {
+                    builder = builder.session_id(Some(*session_id));
                 }
                 TaskEvent::Deleted => {
                     // Soft delete — repo-level flag; no entity state change.
@@ -317,6 +325,15 @@ impl Task {
         }
         self.project_id = project_id;
         self.events.push(TaskEvent::Moved { project_id });
+        Idempotent::Executed(())
+    }
+
+    pub fn update_session_id(&mut self, session_id: ClaudeSessionId) -> Idempotent<()> {
+        if self.session_id == Some(session_id) {
+            return Idempotent::AlreadyApplied;
+        }
+        self.session_id = Some(session_id);
+        self.events.push(TaskEvent::SessionIdUpdated { session_id });
         Idempotent::Executed(())
     }
 

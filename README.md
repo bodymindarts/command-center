@@ -49,7 +49,36 @@ clat dash --dangerously-skip-permissions
 clat spawn "task" -p task="..." --dangerously-skip-permissions
 ```
 
-This passes `--dangerously-skip-permissions` to every Claude Code subprocess (ExO, PM sessions, and spawned worker agents). All permission hooks are bypassed and tool restrictions (`--allowedTools`) are lifted — Claude gets unrestricted access to your system. Use this only in trusted, sandboxed environments where you want fully autonomous operation without approval prompts.
+This passes `--dangerously-skip-permissions` to every agent subprocess (ExO, PM sessions, and spawned worker agents). All permission hooks are bypassed and tool restrictions are lifted — the agent gets unrestricted access to your system. Use this only in trusted, sandboxed environments where you want fully autonomous operation without approval prompts.
+
+#### Choosing an agent harness (`claude` or `agy`) & Side-by-Side Mode
+
+Command Center supports running Claude Code (`claude`, default) and Google Antigravity CLI (`agy`) **side-by-side** in completely isolated instances while sharing `agent-memory` (`data/memory`):
+
+| Resource | `claude` (default) | `agy` (`--harness agy` / `CLAT_HARNESS=agy`) |
+| --- | --- | --- |
+| SQLite & session data | `data/` (`CLAT_DATA_DIR` override) | `data-agy/` (`CLAT_DATA_DIR` override) |
+| Permission socket | `/tmp/cc-permissions.sock` | `/tmp/cc-permissions-agy.sock` |
+| MCP HTTP server | `127.0.0.1:9111` (`CLAT_MCP_PORT`) | `127.0.0.1:9112` (`CLAT_MCP_PORT`) |
+| tmux session (`clat start`) | `exo` | `exo-agy` |
+| Shared agent memory | `data/memory` (`CLAT_MEMORY_DIR`) | `data/memory` (`CLAT_MEMORY_DIR`) |
+
+```sh
+clat start --harness agy                         # launch isolated agy workspace (tmux `exo-agy`, data-agy/, port 9112)
+clat dash --harness agy                          # standalone agy dashboard
+clat --harness agy list                          # inspect tasks in the agy instance from any shell
+clat --harness agy spawn "fix-bug" -p task="..." # spawn a task into the agy instance
+CLAT_HARNESS=agy clat start                      # set default harness via env var
+```
+
+Inside `exo-agy` (and inside `agy` ExO, PM, and worker shells), `CLAT_HARNESS=agy` is exported automatically so plain `clat` commands route to the `agy` instance without affecting a running Claude instance.
+
+For Telegram when running both dashboards simultaneously, pass `--no-telegram` (or `CLAT_DISABLE_TELEGRAM=1`), or configure a dedicated bot with `AGY_TELEGRAM_BOT_TOKEN` and `AGY_TELEGRAM_CHAT_ID` (if unset while Claude's dashboard is active, the `agy` dashboard skips polling the shared bot token automatically to avoid `409 Conflict`).
+
+Optional model overrides for `agy`:
+
+- `CLAT_AGY_TASK_MODEL` (default: `gemini-4-hydrogen-high`) — model slug for spawned worker tasks
+- `CLAT_AGY_ASSISTANT_MODEL` (default: `gemini-4-neon-high`) — model slug for ExO and PM sessions
 
 **Global shortcuts** (work everywhere):
 

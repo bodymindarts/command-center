@@ -1,10 +1,12 @@
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::mpsc;
 
+use crate::harness::HarnessKind;
 use crate::primitives::ProjectId;
 
 pub const EXO_SYSTEM_PROMPT: &str = "\
@@ -145,6 +147,7 @@ pub enum SessionKey {
     Project(ProjectId),
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum AssistantEvent {
     TextDelta(String),
     ToolStart(String),
@@ -154,9 +157,10 @@ pub enum AssistantEvent {
     Error(String),
 }
 
-/// Persistent claude session. The claude process stays alive across turns
-/// — messages are sent on stdin and responses streamed back on stdout without
-/// any respawn between turns. Used for both ExO and PM sessions.
+/// Persistent assistant session (Claude Code or Antigravity CLI). The agent
+/// process stays alive across turns — messages are sent on stdin and responses
+/// streamed back on stdout without respawning between turns. Used for both ExO
+/// and PM sessions.
 pub struct AssistantSession {
     stdin: Option<ChildStdin>,
     cancel: Arc<AtomicBool>,
@@ -168,12 +172,16 @@ pub struct AssistantSession {
     session_id: Option<String>,
     system_prompt: String,
     skip_permissions: bool,
+    harness: HarnessKind,
+    project_root: PathBuf,
+    data_dir: PathBuf,
 }
 
 impl AssistantSession {
-    /// Create a new session and eagerly spawn the claude process so it
+    /// Create a new session and eagerly spawn the agent process so it
     /// warms up in the background. `Command::spawn` returns immediately
     /// (fork+exec) so this does not block the caller.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         session_key: SessionKey,
         session_id: Option<&str>,
@@ -181,6 +189,9 @@ impl AssistantSession {
         system_prompt: &str,
         event_tx: mpsc::UnboundedSender<(SessionKey, AssistantEvent)>,
         skip_permissions: bool,
+        harness: HarnessKind,
+        project_root: PathBuf,
+        data_dir: PathBuf,
     ) -> Self {
         let mut session = AssistantSession {
             stdin: None,
@@ -191,12 +202,22 @@ impl AssistantSession {
             session_id: session_id.map(|s| s.to_string()),
             system_prompt: system_prompt.to_string(),
             skip_permissions,
+            harness,
+            project_root,
+            data_dir,
         };
         session.spawn_process(session_id.is_some());
         session
     }
 
     fn spawn_process(&mut self, resume: bool) {
+        match self.harness {
+            HarnessKind::Claude => self.spawn_claude_process(resume),
+            HarnessKind::Agy => self.spawn_agy_process(resume),
+        }
+    }
+
+    fn spawn_claude_process(&mut self, resume: bool) {
         let mut args = vec![
             "-p".to_string(),
             "--input-format".to_string(),
@@ -244,6 +265,8 @@ impl AssistantSession {
         cmd.args(&args)
             .env_remove("CLAUDECODE")
             .env("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1")
+            .env(crate::harness::HARNESS_ENV, self.harness.to_string())
+            .env(crate::config::DATA_DIR_ENV, &self.data_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -290,15 +313,157 @@ impl AssistantSession {
         });
     }
 
-    /// Send a message to the running claude process.
-    /// If the process has exited, spawns a new one first (with --resume).
+    fn spawn_agy_process(&mut self, resume: bool) {
+        let agent_name = match &self.session_key {
+            SessionKey::Exo => "clat-exo".to_string(),
+            SessionKey::Project(pid) => format!("clat-pm-{pid}"),
+        };
+        let description = match &self.session_key {
+            SessionKey::Exo => "Command Center Executive Orchestrator (ExO)",
+            SessionKey::Project(_) => "Command Center Project Manager (PM)",
+        };
+
+        if let Err(e) = crate::harness::write_agy_agent_file(
+            &self.project_root,
+            &agent_name,
+            description,
+            &self.system_prompt,
+        ) {
+            let _ = self.event_tx.send((
+                self.session_key.clone(),
+                AssistantEvent::Error(format!("Failed to write agy agent config: {e}")),
+            ));
+            return;
+        }
+        crate::harness::exclude_from_git_best_effort(&self.project_root, ".agents/");
+
+        let mut trusted_workspaces = vec![self.project_root.display().to_string()];
+        if let Ok(canon) = std::fs::canonicalize(&self.project_root) {
+            let canon_str = canon.display().to_string();
+            if !trusted_workspaces.contains(&canon_str) {
+                trusted_workspaces.push(canon_str);
+            }
+        }
+        let settings_path = self.project_root.join(".agents/assistant-settings.json");
+        let assistant_settings = serde_json::json!({
+            "toolPermission": "always-proceed",
+            "agentMode": "",
+            "enableTerminalSandbox": false,
+            "notifications": false,
+            "trustedWorkspaces": trusted_workspaces,
+            "permissions": {
+                "allow": [
+                    "command(*)",
+                    "read_file(*)",
+                    "write_file(*)",
+                    "mcp(clat/*)",
+                    "mcp(drua/*)",
+                    "mcp(galoy-agents/*)"
+                ]
+            }
+        });
+        if let Ok(pretty) = serde_json::to_string_pretty(&assistant_settings) {
+            let _ = std::fs::write(&settings_path, pretty);
+        }
+
+        let mut args = vec![
+            "--input-format".to_string(),
+            "stream-json".to_string(),
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--agent".to_string(),
+            agent_name,
+            "--model".to_string(),
+            crate::harness::agy_assistant_model(),
+            "--settings".to_string(),
+            settings_path.display().to_string(),
+        ];
+        if self.skip_permissions {
+            args.push("--dangerously-skip-permissions".to_string());
+        }
+        if resume && let Some(ref sid) = self.session_id {
+            args.push("--conversation".to_string());
+            args.push(sid.clone());
+        }
+
+        let mut cmd = Command::new("agy");
+        cmd.args(&args)
+            .current_dir(&self.project_root)
+            .env(crate::harness::HARNESS_ENV, self.harness.to_string())
+            .env(crate::config::DATA_DIR_ENV, &self.data_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let project_bin = self.project_root.join("bin");
+        if project_bin.is_dir() {
+            let current_path = std::env::var("PATH").unwrap_or_default();
+            let bin_str = project_bin.display().to_string();
+            let already_first = current_path.split(':').next() == Some(bin_str.as_str());
+            if !already_first {
+                let new_path = if current_path.is_empty() {
+                    bin_str
+                } else {
+                    format!("{bin_str}:{current_path}")
+                };
+                cmd.env("PATH", new_path);
+            }
+        }
+        if std::path::Path::new("/bin/zsh").exists() {
+            cmd.env("SHELL", "/bin/zsh");
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = self.event_tx.send((
+                    self.session_key.clone(),
+                    AssistantEvent::Error(format!("Failed to spawn agy: {e}")),
+                ));
+                return;
+            }
+        };
+
+        self.stdin = child.stdin.take();
+        if self.stdin.is_none() {
+            let _ = self.event_tx.send((
+                self.session_key.clone(),
+                AssistantEvent::Error("Failed to open agy stdin pipe".into()),
+            ));
+            let _ = child.kill();
+            return;
+        }
+
+        let stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                let _ = self.event_tx.send((
+                    self.session_key.clone(),
+                    AssistantEvent::Error("Failed to open agy stdout pipe".into()),
+                ));
+                let _ = child.kill();
+                self.stdin = None;
+                return;
+            }
+        };
+
+        let tx = self.event_tx.clone();
+        let cancel = Arc::clone(&self.cancel);
+        let active = Arc::clone(&self.active);
+        let key = self.session_key.clone();
+        tokio::task::spawn_blocking(move || {
+            read_agy_stdout(child, stdout, tx, cancel, active, key);
+        });
+    }
+
+    /// Send a message to the running assistant process.
+    /// If the process has exited, spawns a new one first (with resume).
     pub fn send_message(&mut self, message: &str, session_id: Option<&str>) {
         // Update session_id if provided
         if let Some(sid) = session_id {
             self.session_id = Some(sid.to_string());
         }
 
-        // Respawn if process is gone (with --resume for context)
+        // Respawn if process is gone (with resume for context)
         if self.stdin.is_none() {
             self.spawn_process(true);
         }
@@ -314,21 +479,31 @@ impl AssistantSession {
             }
         };
 
-        let sid = self.session_id.as_deref().unwrap_or("default");
-        let msg_json = serde_json::json!({
-            "type": "user",
-            "message": {
-                "role": "user",
-                "content": message,
-            },
-            "session_id": sid,
-            "parent_tool_use_id": null,
-        });
+        let msg_json = match self.harness {
+            HarnessKind::Claude => {
+                let sid = self.session_id.as_deref().unwrap_or("default");
+                serde_json::json!({
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": message,
+                    },
+                    "session_id": sid,
+                    "parent_tool_use_id": null,
+                })
+            }
+            HarnessKind::Agy => serde_json::json!({
+                "event": "user",
+                "message": {
+                    "content": message,
+                },
+            }),
+        };
 
         if let Err(e) = writeln!(stdin, "{}", msg_json) {
             let _ = self.event_tx.send((
                 self.session_key.clone(),
-                AssistantEvent::Error(format!("Failed to write to claude stdin: {e}")),
+                AssistantEvent::Error(format!("Failed to write to assistant stdin: {e}")),
             ));
             self.stdin = None;
             return;
@@ -336,7 +511,7 @@ impl AssistantSession {
         if let Err(e) = stdin.flush() {
             let _ = self.event_tx.send((
                 self.session_key.clone(),
-                AssistantEvent::Error(format!("Failed to flush claude stdin: {e}")),
+                AssistantEvent::Error(format!("Failed to flush assistant stdin: {e}")),
             ));
             self.stdin = None;
         }
@@ -457,6 +632,137 @@ fn read_stdout(
     let _ = tx.send((key, AssistantEvent::ProcessExited));
 }
 
+/// Background reader for `agy --input-format stream-json --output-format stream-json`.
+fn read_agy_stdout(
+    mut child: Child,
+    stdout: std::process::ChildStdout,
+    tx: mpsc::UnboundedSender<(SessionKey, AssistantEvent)>,
+    cancel: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+    key: SessionKey,
+) {
+    let reader = std::io::BufReader::new(stdout);
+
+    for line in reader.lines() {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            return;
+        }
+
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = tx.send((
+                    key.clone(),
+                    AssistantEvent::Error(format!("Error reading agy output: {e}")),
+                ));
+                break;
+            }
+        };
+
+        if line.is_empty() {
+            continue;
+        }
+
+        let is_active = active.load(Ordering::Relaxed);
+        for ev in parse_agy_stream_line(&line, is_active) {
+            let _ = tx.send((key.clone(), ev));
+        }
+    }
+
+    match child.wait() {
+        Ok(status) if !status.success() => {
+            let _ = tx.send((
+                key.clone(),
+                AssistantEvent::Error(format!("agy process exited with {status}")),
+            ));
+        }
+        Err(e) => {
+            let _ = tx.send((
+                key.clone(),
+                AssistantEvent::Error(format!("Failed to wait on agy process: {e}")),
+            ));
+        }
+        _ => {}
+    }
+    let _ = tx.send((key, AssistantEvent::ProcessExited));
+}
+
+/// Parse a single NDJSON line from `agy --output-format stream-json`.
+pub(crate) fn parse_agy_stream_line(line: &str, is_active: bool) -> Vec<AssistantEvent> {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(line) else {
+        return Vec::new();
+    };
+    let event_type = parsed.get("event").and_then(|v| v.as_str()).unwrap_or("");
+    let mut events = Vec::new();
+
+    match event_type {
+        "init" => {
+            if let Some(cid) = parsed
+                .get("conversation_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                events.push(AssistantEvent::SessionId(cid.to_string()));
+            }
+        }
+        "step_update" if is_active => {
+            if let Some(su) = parsed.get("step_update") {
+                let step_type = su.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+                let state = su.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                match step_type {
+                    "agent_response" => {
+                        if let Some(delta) = su
+                            .get("text_delta")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            events.push(AssistantEvent::TextDelta(delta.to_string()));
+                        }
+                    }
+                    "tool" if state == "ACTIVE" => {
+                        let name = su
+                            .get("tool_name")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| {
+                                su.get("tool_info")
+                                    .and_then(|ti| ti.get("name"))
+                                    .and_then(|v| v.as_str())
+                            })
+                            .unwrap_or("tool");
+                        events.push(AssistantEvent::ToolStart(name.to_string()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "result" if is_active => {
+            if let Some(res) = parsed.get("result") {
+                if let Some(cid) = res
+                    .get("conversation_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    events.push(AssistantEvent::SessionId(cid.to_string()));
+                }
+                let status = res.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if status == "ERROR" {
+                    let msg = res
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown agy error")
+                        .to_string();
+                    events.push(AssistantEvent::Error(msg));
+                }
+            }
+            events.push(AssistantEvent::TurnDone);
+        }
+        _ => {}
+    }
+
+    events
+}
+
 /// Handle an inner streaming event (unwrapped from the stream_event wrapper).
 /// Matches content_block_delta for text and content_block_start for tool_use.
 fn handle_stream_event(
@@ -487,5 +793,71 @@ fn handle_stream_event(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_agy_init_emits_session_id_even_when_inactive() {
+        let line = r#"{"event":"init","conversation_id":"3fff7c60-f002-44f7-b1c0-b9c2e99f48da","init":{"model":"gemini-4-neon-high"}}"#;
+        let events = parse_agy_stream_line(line, false);
+        assert_eq!(
+            events,
+            vec![AssistantEvent::SessionId(
+                "3fff7c60-f002-44f7-b1c0-b9c2e99f48da".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn parse_agy_stream_suppresses_content_during_replay() {
+        let line = r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"old"}}"#;
+        assert!(parse_agy_stream_line(line, false).is_empty());
+        let res = r#"{"event":"result","result":{"conversation_id":"abc","status":"SUCCESS","response":"old"}}"#;
+        assert!(parse_agy_stream_line(res, false).is_empty());
+    }
+
+    #[test]
+    fn parse_agy_stream_deltas_and_tool_dedup() {
+        let delta = r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hello "}}"#;
+        assert_eq!(
+            parse_agy_stream_line(delta, true),
+            vec![AssistantEvent::TextDelta("Hello ".to_string())]
+        );
+
+        let tool_active = r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}"#;
+        assert_eq!(
+            parse_agy_stream_line(tool_active, true),
+            vec![AssistantEvent::ToolStart("run_command".to_string())]
+        );
+
+        // DONE for the same tool step should not emit a duplicate ToolStart.
+        let tool_done = r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command"}}"#;
+        assert!(parse_agy_stream_line(tool_done, true).is_empty());
+    }
+
+    #[test]
+    fn parse_agy_result_success_and_error() {
+        let ok = r#"{"event":"result","result":{"conversation_id":"cid-1","status":"SUCCESS","response":"ok"}}"#;
+        assert_eq!(
+            parse_agy_stream_line(ok, true),
+            vec![
+                AssistantEvent::SessionId("cid-1".to_string()),
+                AssistantEvent::TurnDone,
+            ]
+        );
+
+        let err = r#"{"event":"result","result":{"conversation_id":"cid-1","status":"ERROR","error":"bad model"}}"#;
+        assert_eq!(
+            parse_agy_stream_line(err, true),
+            vec![
+                AssistantEvent::SessionId("cid-1".to_string()),
+                AssistantEvent::Error("bad model".to_string()),
+                AssistantEvent::TurnDone,
+            ]
+        );
     }
 }

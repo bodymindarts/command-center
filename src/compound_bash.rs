@@ -264,6 +264,91 @@ pub fn make_pretool_allow_response(reason: &str) -> String {
     .to_string()
 }
 
+/// Per-worktree permission policy written by `AgyHarness::setup_dir_config`
+/// to `.agents/policy.json` and consulted by the dashboard on `agy` `PreToolUse`.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AgyPolicy {
+    #[serde(default)]
+    pub skip_permissions: bool,
+    /// Explicitly allowed non-shell tools (e.g. `search_web`, `read_url_content`).
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    /// Explicitly denied tools (e.g. `write_file`, `edit_file` for read-only skills).
+    #[serde(default)]
+    pub denied_tools: Vec<String>,
+    /// Allowed shell patterns in Claude-style syntax (`git status:*`, `pwd`, `*`).
+    #[serde(default)]
+    pub allowed_bash_patterns: Vec<String>,
+    /// Allowed MCP server names (e.g. `clat`, `galoy-agents`, `drua`).
+    #[serde(default)]
+    pub allowed_mcp_servers: Vec<String>,
+    /// When true, any `run_command` is auto-approved (matches `allowed_tools = ["Bash"]`).
+    #[serde(default)]
+    pub allow_all_commands: bool,
+}
+
+impl AgyPolicy {
+    pub fn load(worktree_path: &Path) -> Option<Self> {
+        let path = worktree_path.join(".agents/policy.json");
+        let content = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&content).ok()
+    }
+
+    /// Check whether a shell command (simple or compound) is allowed by this policy.
+    pub fn allows_command(&self, command: &str, worktree_path: &Path) -> bool {
+        if self.allow_all_commands {
+            return true;
+        }
+        let patterns: Vec<BashPattern> = self
+            .allowed_bash_patterns
+            .iter()
+            .map(|p| {
+                if let Some(prefix) = p.strip_suffix(":*") {
+                    BashPattern::Prefix(prefix.to_string())
+                } else {
+                    BashPattern::Exact(p.clone())
+                }
+            })
+            .collect();
+        if patterns.is_empty() {
+            return false;
+        }
+        if !is_compound(command) {
+            return matches_any_pattern(command, &patterns)
+                || is_cd_inside_worktree(command, worktree_path);
+        }
+        let Some(ast) = parse_with_shfmt(command) else {
+            return false;
+        };
+        let Some(commands) = extract_commands(&ast) else {
+            return false;
+        };
+        !commands.is_empty()
+            && commands.iter().all(|cmd| {
+                matches_any_pattern(cmd, &patterns) || is_cd_inside_worktree(cmd, worktree_path)
+            })
+    }
+
+    /// Check whether an MCP tool call (lazy `call_mcp_tool` or eager `mcp_<server>_<tool>`)
+    /// targets an allowed MCP server.
+    pub fn allows_mcp_call(&self, tool_name: &str, tool_input: Option<&Value>) -> bool {
+        if tool_name == "call_mcp_tool" {
+            let server = tool_input
+                .and_then(|v| v.get("ServerName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            return self.allowed_mcp_servers.iter().any(|s| s == server);
+        }
+        if let Some(rest) = tool_name.strip_prefix("mcp_") {
+            return self.allowed_mcp_servers.iter().any(|s| {
+                let normalized = s.replace('-', "_");
+                rest.starts_with(&format!("{s}_")) || rest.starts_with(&format!("{normalized}_"))
+            });
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,5 +693,40 @@ mod tests {
 
         // cd outside worktree should fail
         assert!(!should_approve("cd /tmp && git status", dir.path()));
+    }
+
+    #[test]
+    fn agy_policy_allows_simple_and_compound_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = AgyPolicy {
+            allowed_bash_patterns: vec!["cargo fmt:*".to_string(), "git status:*".to_string()],
+            ..Default::default()
+        };
+
+        assert!(policy.allows_command("cargo fmt --check", dir.path()));
+        assert!(!policy.allows_command("rm -rf /", dir.path()));
+
+        if Command::new("shfmt").arg("--version").output().is_ok() {
+            assert!(policy.allows_command("cargo fmt && git status", dir.path()));
+            assert!(!policy.allows_command("cargo fmt && rm -rf /", dir.path()));
+        }
+    }
+
+    #[test]
+    fn agy_policy_allows_mcp_lazy_and_eager() {
+        let policy = AgyPolicy {
+            allowed_mcp_servers: vec!["clat".to_string(), "galoy-agents".to_string()],
+            ..Default::default()
+        };
+
+        let lazy_ok = serde_json::json!({"ServerName": "clat", "ToolName": "send_message"});
+        assert!(policy.allows_mcp_call("call_mcp_tool", Some(&lazy_ok)));
+
+        let lazy_denied = serde_json::json!({"ServerName": "evil", "ToolName": "drop_db"});
+        assert!(!policy.allows_mcp_call("call_mcp_tool", Some(&lazy_denied)));
+
+        assert!(policy.allows_mcp_call("mcp_clat_send_message", None));
+        assert!(policy.allows_mcp_call("mcp_galoy_agents_search_code", None));
+        assert!(!policy.allows_mcp_call("mcp_unknown_tool", None));
     }
 }

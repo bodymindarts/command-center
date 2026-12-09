@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::os::unix::net::UnixStream;
 
+use crate::permission::HookProtocol;
 use crate::primitives::{ProjectId, TaskName};
 use crate::project::Project;
 
@@ -11,10 +12,14 @@ pub struct ActivePermission {
     pub tool_name: String,
     pub tool_input_summary: String,
     pub permission_suggestions: Vec<serde_json::Value>,
-    /// AskUser question text (set when tool_name == "AskUserQuestion").
+    /// AskUser question text (set when tool_name == "AskUserQuestion" or "ask_question").
     pub askuser_question: Option<String>,
     /// AskUser options (label, description pairs).
     pub askuser_options: Vec<(String, String)>,
+    /// Originating hook protocol (Claude PermissionRequest vs Agy PreToolUse).
+    pub protocol: HookProtocol,
+    /// Optional trust key remembered in `PermissionStore` when the user trusts (`Ctrl+T`).
+    pub trust_key: Option<String>,
 }
 
 impl ActivePermission {
@@ -26,13 +31,30 @@ impl ActivePermission {
 /// Manages pending permission requests keyed by task name.
 pub struct PermissionStore {
     inner: HashMap<TaskName, VecDeque<ActivePermission>>,
+    /// Per-task session-trusted rules (used for `agy` where `PreToolUse`
+    /// evaluates trust locally in addition to returning `permissionOverrides`).
+    trusted_rules: HashMap<TaskName, HashSet<String>>,
 }
 
 impl PermissionStore {
     pub fn new() -> Self {
         Self {
             inner: HashMap::new(),
+            trusted_rules: HashMap::new(),
         }
+    }
+
+    pub fn add_trusted_rule(&mut self, task_name: &TaskName, key: String) {
+        self.trusted_rules
+            .entry(task_name.clone())
+            .or_default()
+            .insert(key);
+    }
+
+    pub fn is_trusted(&self, task_name: &TaskName, key: &str) -> bool {
+        self.trusted_rules
+            .get(task_name)
+            .is_some_and(|set| set.contains(key))
     }
 
     pub fn add(&mut self, perm: ActivePermission) {

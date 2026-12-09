@@ -2,6 +2,8 @@
 /result
 .direnv/
 data/
+data-*/
+.agents/
 .bacon-locations
 TASK.md
 .env

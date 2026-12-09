@@ -31,11 +31,13 @@ use crate::runtime::{Runtime, TmuxRuntime};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let global_harness = cli.harness;
 
     let command = cli.command.unwrap_or(Command::Dash {
         resume: None,
         caffeinate: false,
         dangerously_skip_permissions: false,
+        no_telegram: false,
     });
 
     let skip_permissions = match &command {
@@ -53,7 +55,7 @@ async fn main() -> anyhow::Result<()> {
         } => *dangerously_skip_permissions,
         _ => false,
     };
-    let app = ClatApp::init(TmuxRuntime, skip_permissions).await?;
+    let app = ClatApp::init_with_harness(TmuxRuntime, skip_permissions, global_harness).await?;
 
     match command {
         Command::Spawn {
@@ -78,6 +80,7 @@ async fn main() -> anyhow::Result<()> {
                     no_worktree,
                     scratch,
                     project,
+                    harness: global_harness,
                 },
             )
             .await?
@@ -90,11 +93,23 @@ async fn main() -> anyhow::Result<()> {
         Command::Move { id, project } => cmd_move(app, &id, &project).await?,
         Command::Delete { id } => cmd_delete(app, &id).await?,
         Command::Dash {
-            resume, caffeinate, ..
-        } => cmd_dash(app, resume.as_deref(), caffeinate).await?,
+            resume,
+            caffeinate,
+            no_telegram,
+            ..
+        } => cmd_dash(app, resume.as_deref(), caffeinate, no_telegram).await?,
         Command::Start {
-            resume, caffeinate, ..
-        } => cmd_start(resume.as_deref(), caffeinate, skip_permissions)?,
+            resume,
+            caffeinate,
+            no_telegram,
+            ..
+        } => cmd_start(
+            resume.as_deref(),
+            caffeinate,
+            skip_permissions,
+            no_telegram,
+            app.default_harness(),
+        )?,
         Command::Goto { id } => cmd_goto(app, &id).await?,
         Command::Send {
             project,
@@ -135,18 +150,24 @@ async fn cmd_dash<R: Runtime>(
     app: ClatApp<R>,
     resume: Option<&str>,
     caffeinate: bool,
+    no_telegram: bool,
 ) -> anyhow::Result<()> {
     let app = Arc::new(app);
     let project_root = app.project_root().to_path_buf();
+    let data_dir = app.data_dir().to_path_buf();
+    let active_harness = app.default_harness();
 
-    // Start MCP server on localhost.
-    const MCP_PORT: u16 = 9111;
-    match mcp::start_mcp_server(Arc::clone(&app), MCP_PORT).await {
+    // Start MCP server on a per-harness localhost port (9111 Claude, 9112 Agy).
+    let mcp_port = mcp::mcp_port_for(active_harness);
+    match mcp::start_mcp_server(Arc::clone(&app), mcp_port).await {
         Ok(url) => {
-            mcp::write_mcp_url_breadcrumb(&project_root, &url);
-            // Write a project-root .mcp.json with an ExO-scoped JWT (no project)
-            // so the ExO Claude Code session connects without inheriting a stale
-            // project association.
+            // SAFETY: called once at startup before spawning assistant processes.
+            unsafe {
+                std::env::set_var(mcp::MCP_URL_ENV, &url);
+            }
+            mcp::write_mcp_url_breadcrumb_in(&data_dir, &project_root, active_harness, &url);
+            // Write only this harness's project-root MCP config so two side-by-side
+            // dashboards never overwrite or delete each other's ExO MCP config.
             let exo_claims = crate::jwt::AgentClaims {
                 sub: "exo".into(),
                 role: "exo".into(),
@@ -154,31 +175,46 @@ async fn cmd_dash<R: Runtime>(
                 iat: chrono::Utc::now().timestamp() as u64,
             };
             if let Ok(token) = app.jwt_signer().sign(&exo_claims) {
-                let mcp_json = serde_json::json!({
-                    "mcpServers": {
-                        "clat": {
-                            "type": "http",
-                            "url": format!("{url}?token={token}"),
-                            "headers": {
-                                "Authorization": format!("Bearer {token}")
+                match active_harness {
+                    harness::HarnessKind::Claude => {
+                        let mcp_json = serde_json::json!({
+                            "mcpServers": {
+                                "clat": {
+                                    "type": "http",
+                                    "url": format!("{url}?token={token}"),
+                                    "headers": {
+                                        "Authorization": format!("Bearer {token}")
+                                    }
+                                }
                             }
-                        }
+                        });
+                        let _ = std::fs::write(
+                            project_root.join(".mcp.json"),
+                            serde_json::to_string_pretty(&mcp_json).unwrap(),
+                        );
                     }
-                });
-                let _ = std::fs::write(
-                    project_root.join(".mcp.json"),
-                    serde_json::to_string_pretty(&mcp_json).unwrap(),
-                );
+                    harness::HarnessKind::Agy => {
+                        let _ = harness::write_agy_mcp_config(&project_root, &url, &token);
+                        harness::exclude_from_git_best_effort(&project_root, ".agents/");
+                    }
+                }
             }
         }
         Err(e) => {
-            eprintln!("warning: failed to start MCP server: {e}");
+            eprintln!("warning: failed to start MCP server on port {mcp_port}: {e}");
         }
     }
 
-    let result = tui::run(app, resume, caffeinate).await;
-    mcp::remove_mcp_url_breadcrumb(&project_root);
-    let _ = std::fs::remove_file(project_root.join(".mcp.json"));
+    let result = tui::run(app, resume, caffeinate, no_telegram).await;
+    mcp::remove_mcp_url_breadcrumb_in(&data_dir, &project_root, active_harness);
+    match active_harness {
+        harness::HarnessKind::Claude => {
+            let _ = std::fs::remove_file(project_root.join(".mcp.json"));
+        }
+        harness::HarnessKind::Agy => {
+            let _ = std::fs::remove_file(project_root.join(".agents/mcp_config.json"));
+        }
+    }
     result
 }
 
@@ -191,6 +227,7 @@ struct SpawnOpts {
     no_worktree: bool,
     scratch: bool,
     project: Option<String>,
+    harness: Option<harness::HarnessKind>,
 }
 
 async fn cmd_spawn<R: Runtime>(app: ClatApp<R>, opts: SpawnOpts) -> anyhow::Result<()> {
@@ -225,7 +262,8 @@ async fn cmd_spawn<R: Runtime>(app: ClatApp<R>, opts: SpawnOpts) -> anyhow::Resu
 
     // Inherit project from parent task's breadcrumb if not explicitly set.
     let project = opts.project.or_else(|| {
-        std::fs::read_to_string(".claude/project")
+        std::fs::read_to_string(".agents/project")
+            .or_else(|_| std::fs::read_to_string(".claude/project"))
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -239,7 +277,7 @@ async fn cmd_spawn<R: Runtime>(app: ClatApp<R>, opts: SpawnOpts) -> anyhow::Resu
             work_dir_mode,
             prompt_mode,
             project,
-            harness: None,
+            harness: opts.harness,
         })
         .await?;
     println!(
@@ -422,13 +460,15 @@ fn cmd_start(
     resume: Option<&str>,
     caffeinate: bool,
     dangerously_skip_permissions: bool,
+    no_telegram: bool,
+    harness: harness::HarnessKind,
 ) -> anyhow::Result<()> {
     let exe = std::env::current_exe()
         .context("failed to resolve current executable")?
         .display()
         .to_string();
 
-    let mut dash_cmd = format!("{exe} dash");
+    let mut dash_cmd = format!("{exe} dash --harness {harness}");
     if let Some(sid) = resume {
         dash_cmd.push_str(&format!(" --resume {sid}"));
     }
@@ -438,21 +478,82 @@ fn cmd_start(
     if dangerously_skip_permissions {
         dash_cmd.push_str(" --dangerously-skip-permissions");
     }
+    if no_telegram {
+        dash_cmd.push_str(" --no-telegram");
+    }
+
+    let session_name = match harness {
+        harness::HarnessKind::Claude => "exo",
+        harness::HarnessKind::Agy => "exo-agy",
+    };
 
     if std::env::var("TMUX").is_ok() {
         let top_pane = runtime::tmux_cmd(&["display-message", "-p", "#{pane_id}"])?;
-        runtime::tmux_cmd(&["split-window", "-v", "-t", &top_pane])?;
+        let bottom_pane = runtime::tmux_cmd(&[
+            "split-window",
+            "-v",
+            "-t",
+            &top_pane,
+            "-P",
+            "-F",
+            "#{pane_id}",
+        ])?;
         runtime::tmux_cmd(&["resize-pane", "-t", &top_pane, "-D", "8"])?;
+        if harness == harness::HarnessKind::Agy {
+            runtime::tmux_cmd(&[
+                "send-keys",
+                "-t",
+                &bottom_pane,
+                "export CLAT_HARNESS=agy",
+                "Enter",
+            ])?;
+        }
         runtime::tmux_cmd(&["send-keys", "-t", &top_pane, &dash_cmd, "Enter"])?;
     } else {
-        runtime::tmux_cmd(&["new-session", "-d", "-s", "exo", "-n", "exo"])?;
-        let top_pane = runtime::tmux_cmd(&["list-panes", "-t", "exo:exo", "-F", "#{pane_id}"])?;
+        runtime::tmux_cmd(&["new-session", "-d", "-s", session_name, "-n", session_name])?;
+        if harness == harness::HarnessKind::Agy {
+            let _ = runtime::tmux_cmd(&[
+                "set-environment",
+                "-t",
+                session_name,
+                harness::HARNESS_ENV,
+                "agy",
+            ]);
+            if let Ok(data_dir) = std::env::var(config::DATA_DIR_ENV) {
+                let _ = runtime::tmux_cmd(&[
+                    "set-environment",
+                    "-t",
+                    session_name,
+                    config::DATA_DIR_ENV,
+                    &data_dir,
+                ]);
+            }
+        }
+        let target = format!("{session_name}:{session_name}");
+        let top_pane = runtime::tmux_cmd(&["list-panes", "-t", &target, "-F", "#{pane_id}"])?;
         runtime::tmux_cmd(&["send-keys", "-t", &top_pane, &dash_cmd, "Enter"])?;
-        runtime::tmux_cmd(&["split-window", "-v", "-t", "exo:exo"])?;
+        let bottom_pane = runtime::tmux_cmd(&[
+            "split-window",
+            "-v",
+            "-t",
+            &target,
+            "-P",
+            "-F",
+            "#{pane_id}",
+        ])?;
         runtime::tmux_cmd(&["resize-pane", "-t", &top_pane, "-D", "8"])?;
+        if harness == harness::HarnessKind::Agy {
+            runtime::tmux_cmd(&[
+                "send-keys",
+                "-t",
+                &bottom_pane,
+                "export CLAT_HARNESS=agy",
+                "Enter",
+            ])?;
+        }
 
         let status = std::process::Command::new("tmux")
-            .args(["attach-session", "-t", "exo"])
+            .args(["attach-session", "-t", session_name])
             .status()?;
 
         if !status.success() {
@@ -779,7 +880,12 @@ fn cmd_exo_send<R: Runtime>(
     from: Option<&str>,
 ) -> anyhow::Result<()> {
     let content = format_with_sender(message, from);
-    crate::permission::send_exo_message(app.project_root(), &content)?;
+    crate::permission::send_exo_message(
+        app.data_dir(),
+        app.project_root(),
+        app.default_harness(),
+        &content,
+    )?;
     println!("Sent message to ExO");
     Ok(())
 }
@@ -792,7 +898,13 @@ async fn cmd_project_send<R: Runtime>(
 ) -> anyhow::Result<()> {
     let project = app.resolve_project(name).await?;
     let content = format_with_sender(message, from);
-    crate::permission::send_pm_message(app.project_root(), project.name.as_str(), &content)?;
+    crate::permission::send_pm_message(
+        app.data_dir(),
+        app.project_root(),
+        app.default_harness(),
+        project.name.as_str(),
+        &content,
+    )?;
     println!("Sent message to PM for project '{}'", project.name);
     Ok(())
 }
