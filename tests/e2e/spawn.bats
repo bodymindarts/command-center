@@ -482,6 +482,10 @@ REQJSON
     [ -f "$worktree/.agents/hooks.json" ]
     [ -x "$worktree/.agents/hooks/pre-tool-use.sh" ]
     [ -x "$worktree/.agents/hooks/session-start.sh" ]
+    jq -e '.["clat-dashboard"].PreToolUse[0].hooks[0].timeout == 150' "$worktree/.agents/hooks.json" > /dev/null
+    local hook_resp
+    hook_resp=$(env -u CC_PERM_SOCKET "$worktree/.agents/hooks/pre-tool-use.sh" <<< '{"cwd":"/tmp","toolCall":{"id":"c1","name":"run_command"}}')
+    [ "$hook_resp" = '{"decision":"allow"}' ]
     [ -f "$worktree/.agents/session-settings.json" ]
     [ -f "$worktree/.agents/policy.json" ]
     [ -x "$worktree/.agents/launch.sh" ]

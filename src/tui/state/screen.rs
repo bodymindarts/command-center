@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::primitives::{ProjectId, ProjectName, TaskName};
+use crate::primitives::{ProjectId, ProjectName, TaskName, WindowId};
 use crate::project::Project;
 use crate::task::Task;
 use crate::tui::keybindings::Keybindings;
@@ -50,6 +50,10 @@ pub struct ScreenState {
     /// Global map of task_name → skill_name for all running tasks.
     /// Used for permission logging (log files are per-skill, not per-task).
     global_task_skills: HashMap<TaskName, String>,
+    /// Global map of task_name → tmux window ID for all running tasks.
+    /// Used to hand off `agy` PreToolUse permissions to the native in-pane
+    /// prompt when an attached tmux client is focused on that task's window.
+    global_task_windows: HashMap<TaskName, WindowId>,
     /// User-configurable keybindings.
     pub keybindings: Keybindings,
     /// Timestamp of the previously processed key event. Used to detect rapid
@@ -75,6 +79,7 @@ impl ScreenState {
             global_task_projects: HashMap::new(),
             global_task_work_dirs: Vec::new(),
             global_task_skills: HashMap::new(),
+            global_task_windows: HashMap::new(),
             keybindings,
             prev_key_at: None,
         }
@@ -147,10 +152,24 @@ impl ScreenState {
         projects: HashMap<TaskName, Option<ProjectId>>,
         work_dirs: Vec<(TaskName, String)>,
         skills: HashMap<TaskName, String>,
+        windows: HashMap<TaskName, WindowId>,
     ) {
         self.global_task_projects = projects;
         self.global_task_work_dirs = work_dirs;
         self.global_task_skills = skills;
+        self.global_task_windows = windows;
+    }
+
+    pub fn task_window(&self, name: &TaskName) -> Option<&WindowId> {
+        self.global_task_windows.get(name)
+    }
+
+    pub fn task_names_for_windows(&self, windows: &HashSet<WindowId>) -> HashSet<TaskName> {
+        self.global_task_windows
+            .iter()
+            .filter(|(_, wid)| windows.contains(*wid))
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     pub fn global_task_project(&self, name: &TaskName) -> Option<&Option<ProjectId>> {
@@ -221,18 +240,19 @@ impl ScreenState {
     }
 
     /// Mark the pane for a task (identified by CWD) as active, take its
-    /// pending permission, and return it. Returns `None` if CWD doesn't
-    /// match any task or there is no pending permission.
+    /// matching pending permission, and return it. Returns `None` if CWD doesn't
+    /// match any task or there is no matching pending permission.
     pub fn resolve_permission(
         &mut self,
         cwd: &str,
         task_name_hint: Option<&str>,
+        tool_call_id: Option<&str>,
     ) -> Option<ActivePermission> {
         let name = self.resolve_task_name(cwd, task_name_hint)?;
         if let Some(task_list) = self.task_list_for_task_mut(&name) {
             task_list.activate_task_pane(&name);
         }
-        self.permissions.take(&name)
+        self.permissions.take_matching(&name, tool_call_id)
     }
 
     /// Mark the pane for a task (identified by CWD) as idle.

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -44,6 +44,11 @@ pub trait Runtime: Send + Sync + 'static {
     fn capture_pane_output(&self, pane_id: &str) -> anyhow::Result<String>;
     fn select_window(&self, window_id: &str) -> anyhow::Result<()>;
     fn kill_tmux_window(&self, window_id: &str) -> anyhow::Result<()>;
+
+    /// Window IDs currently displayed by attached tmux clients (empty when detached).
+    fn focused_windows(&self) -> HashSet<WindowId> {
+        HashSet::new()
+    }
 }
 
 /// Default `Runtime` impl: tmux for windowing, `git worktree` for isolation.
@@ -318,6 +323,26 @@ impl Runtime for TmuxRuntime {
         self.tmux_cmd(&["select-window", "-t", window_id])?;
         Ok(())
     }
+
+    fn focused_windows(&self) -> HashSet<WindowId> {
+        tmux_focused_windows()
+    }
+}
+
+/// Returns the set of tmux window IDs (e.g. "@24") currently displayed by
+/// attached tmux clients. Returns an empty set when no client is attached
+/// (e.g. operator is detached / on mobile via Telegram) or tmux is unavailable.
+pub fn tmux_focused_windows() -> HashSet<WindowId> {
+    let mut set = HashSet::new();
+    if let Ok(output) = tmux_cmd(&["list-clients", "-F", "#{window_id}"]) {
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                set.insert(WindowId::from(trimmed.to_string()));
+            }
+        }
+    }
+    set
 }
 
 /// Returns a mapping from tmux window ID (e.g. "@24") to window index (e.g. "2").

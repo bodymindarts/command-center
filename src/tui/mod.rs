@@ -177,7 +177,7 @@ pub async fn run<R: Runtime>(
     // Create the per-harness socket BEFORE spawning ExO/PM sessions so that
     // CC_PERM_SOCKET is in the env when child processes are forked and two
     // side-by-side dashboards (Claude + Agy) never unlink each other's socket.
-    let socket_path = crate::permission::session_socket_path_for(active_harness);
+    let socket_path = crate::permission::session_socket_path_in(&data_dir, active_harness);
     let _ = std::fs::remove_file(&socket_path);
     let listener = tokio::net::UnixListener::bind(&socket_path)?;
     // SAFETY: called once at startup before spawning assistant processes.
@@ -311,11 +311,21 @@ pub async fn run<R: Runtime>(
     let disable_telegram = no_telegram || std::env::var("CLAT_DISABLE_TELEGRAM").is_ok();
     let (tg_tx, mut tg_rx) = if disable_telegram {
         (None, None)
-    } else if let Some((token, chat_id)) = resolve_telegram_credentials(active_harness) {
-        let (tx, rx) = telegram::start(token, chat_id, Arc::clone(&cancel));
-        (Some(tx), Some(rx))
     } else {
-        (None, None)
+        match resolve_telegram_credentials(active_harness) {
+            TelegramCredentials::Configured(token, chat_id) => {
+                let (tx, rx) = telegram::start(token, chat_id, Arc::clone(&cancel));
+                (Some(tx), Some(rx))
+            }
+            TelegramCredentials::SuppressedByClaude => {
+                state.set_status_error(
+                    "Telegram disabled (Claude dashboard active; set AGY_TELEGRAM_BOT_TOKEN for agy)"
+                        .to_string(),
+                );
+                (None, None)
+            }
+            TelegramCredentials::Unconfigured => (None, None),
+        }
     };
 
     let result = run_loop(
@@ -408,6 +418,7 @@ async fn run_loop<R: Runtime>(
         project_contexts,
         app,
         tg_tx,
+        &mut tg_perm.ids,
         &assistant_tx,
         skip_permissions,
     )
@@ -507,6 +518,7 @@ async fn run_loop<R: Runtime>(
                 project_contexts,
                 app,
                 tg_tx,
+                &mut tg_perm.ids,
                 &assistant_tx,
                 skip_permissions,
             )
@@ -521,31 +533,43 @@ async fn run_loop<R: Runtime>(
     }
 }
 
+enum TelegramCredentials {
+    Configured(String, String),
+    SuppressedByClaude,
+    Unconfigured,
+}
+
 /// Resolve Telegram credentials for the active harness.
 ///
 /// For `Agy`, checks `AGY_TELEGRAM_BOT_TOKEN` + `AGY_TELEGRAM_CHAT_ID` first so
 /// a side-by-side `agy` dashboard can use a dedicated bot. If unset, falls back
 /// to `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` only when the Claude dashboard
 /// socket is not actively accepting connections (avoiding Telegram 409 Conflict).
-fn resolve_telegram_credentials(harness: HarnessKind) -> Option<(String, String)> {
+fn resolve_telegram_credentials(harness: HarnessKind) -> TelegramCredentials {
     if harness == HarnessKind::Agy {
         if let (Ok(token), Ok(chat_id)) = (
             std::env::var("AGY_TELEGRAM_BOT_TOKEN"),
             std::env::var("AGY_TELEGRAM_CHAT_ID"),
         ) {
-            return Some((token, chat_id));
+            return TelegramCredentials::Configured(token, chat_id);
         }
         let claude_sock = crate::permission::session_socket_path_for(HarnessKind::Claude);
         if UnixStream::connect(&claude_sock).is_ok() {
-            return None;
+            let has_fallback = std::env::var("TELEGRAM_BOT_TOKEN").is_ok()
+                && std::env::var("TELEGRAM_CHAT_ID").is_ok();
+            return if has_fallback {
+                TelegramCredentials::SuppressedByClaude
+            } else {
+                TelegramCredentials::Unconfigured
+            };
         }
     }
     match (
         std::env::var("TELEGRAM_BOT_TOKEN"),
         std::env::var("TELEGRAM_CHAT_ID"),
     ) {
-        (Ok(token), Ok(chat_id)) => Some((token, chat_id)),
-        _ => None,
+        (Ok(token), Ok(chat_id)) => TelegramCredentials::Configured(token, chat_id),
+        _ => TelegramCredentials::Unconfigured,
     }
 }
 

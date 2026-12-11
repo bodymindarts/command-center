@@ -711,15 +711,28 @@ pub fn reembed_env_in_worktrees(tasks: &[(String, String)], sock_path: &str) {
         }
 
         // Antigravity CLI worktrees (.agents/hooks.json)
-        let agy_hooks_path = work_dir.join(".agents/hooks.json");
+        let agents_dir = work_dir.join(".agents");
+        let agy_hooks_path = agents_dir.join("hooks.json");
         if let Ok(content) = std::fs::read_to_string(&agy_hooks_path)
             && let Ok(mut hooks) = serde_json::from_str::<serde_json::Value>(&content)
         {
+            // Upgrade the managed `clat-dashboard` hook block & scripts in place
+            // so pre-existing worktrees pick up timeout and script fixes on restart.
+            let fresh = agy_hooks_json();
+            if let Some(root_obj) = hooks.as_object_mut()
+                && let Some(managed) = fresh.get("clat-dashboard")
+            {
+                root_obj.insert("clat-dashboard".to_string(), managed.clone());
+            }
             embed_env_in_agy_hooks(&mut hooks, sock_path, Some(name));
             if let Ok(pretty) = serde_json::to_string_pretty(&hooks) {
                 let _ = std::fs::write(&agy_hooks_path, pretty);
             }
-            let _ = std::fs::write(work_dir.join(".agents/perm-socket"), sock_path);
+            let hooks_dir = agents_dir.join("hooks");
+            if std::fs::create_dir_all(&hooks_dir).is_ok() {
+                let _ = write_agy_hook_scripts(&hooks_dir);
+            }
+            let _ = std::fs::write(agents_dir.join("perm-socket"), sock_path);
         }
     }
 }
@@ -1201,7 +1214,7 @@ fn setup_agy_worktree_config(
     let sock_path =
         crate::permission::read_socket_breadcrumb_in(&agy_data_dir, repo_root, HarnessKind::Agy)
             .unwrap_or_else(|| {
-                crate::permission::session_socket_path_for(HarnessKind::Agy)
+                crate::permission::session_socket_path_in(&agy_data_dir, HarnessKind::Agy)
                     .display()
                     .to_string()
             });
@@ -1321,7 +1334,7 @@ fn agy_hooks_json() -> serde_json::Value {
             "PreToolUse": [
                 {
                     "matcher": "*",
-                    "hooks": [handler("pre-tool-use.sh", 620)]
+                    "hooks": [handler("pre-tool-use.sh", 150)]
                 }
             ],
             "PostToolUse": [
@@ -1396,57 +1409,78 @@ pub fn exclude_from_git_best_effort(workspace_dir: &Path, pattern: &str) {
 }
 
 const AGY_HOOK_SESSION_START: &str = r#"#!/bin/sh
-SOCK="${CC_PERM_SOCKET:-/tmp/cc-permissions-agy.sock}"
+SOCK="${CC_PERM_SOCKET:-}"
 INPUT=$(cat)
-if [ -S "$SOCK" ]; then
-  TN_FIELD=""
-  [ -n "$CC_TASK_NAME" ] && TN_FIELD="\"_task_name\":\"$CC_TASK_NAME\","
-  TAGGED="{\"_harness\":\"agy\",\"_hook\":\"SessionStart\",${TN_FIELD}${INPUT#\{}"
-  printf '%s' "$TAGGED" | perl -MIO::Socket::UNIX -e '
+if [ -n "$SOCK" ] && [ -S "$SOCK" ]; then
+  printf '%s' "$INPUT" | perl -MIO::Socket::UNIX -e '
+    $SIG{ALRM} = sub { exit 0 };
+    alarm(8);
     my $d = do { local $/; <STDIN> };
+    my $tn = $ARGV[1];
+    $tn =~ s/([\\"])/\\$1/g;
+    my $extra = length($tn) ? ",\"_task_name\":\"$tn\"" : "";
+    if ($d =~ /^\s*\{\s*\}\s*$/) {
+      $d = "{\"_harness\":\"agy\",\"_hook\":\"SessionStart\"$extra}";
+    } elsif (!($d =~ s/^\s*\{/{"_harness":"agy","_hook":"SessionStart"$extra,/)) {
+      exit 0;
+    }
     my $s = IO::Socket::UNIX->new(Peer => $ARGV[0], Type => SOCK_STREAM) or exit 0;
     print $s $d;
     shutdown($s, 1);
-  ' "$SOCK" >/dev/null 2>&1 || true
+  ' "$SOCK" "${CC_TASK_NAME:-}" >/dev/null 2>&1 || true
 fi
 printf '{}'
 "#;
 
 const AGY_HOOK_PRE_INVOCATION: &str = r#"#!/bin/sh
-SOCK="${CC_PERM_SOCKET:-/tmp/cc-permissions-agy.sock}"
+SOCK="${CC_PERM_SOCKET:-}"
 INPUT=$(cat)
-if [ -S "$SOCK" ]; then
-  TN_FIELD=""
-  [ -n "$CC_TASK_NAME" ] && TN_FIELD="\"_task_name\":\"$CC_TASK_NAME\","
-  TAGGED="{\"_harness\":\"agy\",\"_hook\":\"PreInvocation\",${TN_FIELD}${INPUT#\{}"
-  printf '%s' "$TAGGED" | perl -MIO::Socket::UNIX -e '
+if [ -n "$SOCK" ] && [ -S "$SOCK" ]; then
+  printf '%s' "$INPUT" | perl -MIO::Socket::UNIX -e '
+    $SIG{ALRM} = sub { exit 0 };
+    alarm(8);
     my $d = do { local $/; <STDIN> };
+    my $tn = $ARGV[1];
+    $tn =~ s/([\\"])/\\$1/g;
+    my $extra = length($tn) ? ",\"_task_name\":\"$tn\"" : "";
+    if ($d =~ /^\s*\{\s*\}\s*$/) {
+      $d = "{\"_harness\":\"agy\",\"_hook\":\"PreInvocation\"$extra}";
+    } elsif (!($d =~ s/^\s*\{/{"_harness":"agy","_hook":"PreInvocation"$extra,/)) {
+      exit 0;
+    }
     my $s = IO::Socket::UNIX->new(Peer => $ARGV[0], Type => SOCK_STREAM) or exit 0;
     print $s $d;
     shutdown($s, 1);
-  ' "$SOCK" >/dev/null 2>&1 || true
+  ' "$SOCK" "${CC_TASK_NAME:-}" >/dev/null 2>&1 || true
 fi
 printf '{}'
 "#;
 
 const AGY_HOOK_PRE_TOOL_USE: &str = r#"#!/bin/sh
-SOCK="${CC_PERM_SOCKET:-/tmp/cc-permissions-agy.sock}"
+SOCK="${CC_PERM_SOCKET:-}"
 INPUT=$(cat)
-if [ ! -S "$SOCK" ]; then
+if [ -z "$SOCK" ] || [ ! -S "$SOCK" ]; then
   printf '{"decision":"allow"}'
   exit 0
 fi
-TN_FIELD=""
-[ -n "$CC_TASK_NAME" ] && TN_FIELD="\"_task_name\":\"$CC_TASK_NAME\","
-TAGGED="{\"_harness\":\"agy\",\"_hook\":\"PreToolUse\",${TN_FIELD}${INPUT#\{}"
-RESP=$(printf '%s' "$TAGGED" | perl -MIO::Socket::UNIX -e '
+RESP=$(printf '%s' "$INPUT" | perl -MIO::Socket::UNIX -e '
+  $SIG{ALRM} = sub { exit 0 };
+  alarm(135);
   my $d = do { local $/; <STDIN> };
+  my $tn = $ARGV[1];
+  $tn =~ s/([\\"])/\\$1/g;
+  my $extra = length($tn) ? ",\"_task_name\":\"$tn\"" : "";
+  if ($d =~ /^\s*\{\s*\}\s*$/) {
+    $d = "{\"_harness\":\"agy\",\"_hook\":\"PreToolUse\"$extra}";
+  } elsif (!($d =~ s/^\s*\{/{"_harness":"agy","_hook":"PreToolUse"$extra,/)) {
+    exit 0;
+  }
   my $s = IO::Socket::UNIX->new(Peer => $ARGV[0], Type => SOCK_STREAM) or exit 0;
   print $s $d;
   shutdown($s, 1);
   local $/;
   print <$s>;
-' "$SOCK")
+' "$SOCK" "${CC_TASK_NAME:-}" 2>/dev/null || true)
 if [ -n "$RESP" ]; then
   printf '%s' "$RESP"
 else
@@ -1455,37 +1489,48 @@ fi
 "#;
 
 const AGY_HOOK_POST_TOOL_USE: &str = r#"#!/bin/sh
-SOCK="${CC_PERM_SOCKET:-/tmp/cc-permissions-agy.sock}"
+SOCK="${CC_PERM_SOCKET:-}"
 INPUT=$(cat)
-if [ -S "$SOCK" ]; then
-  TASK_NAME="${CC_TASK_NAME:-}"
+if [ -n "$SOCK" ] && [ -S "$SOCK" ]; then
   printf '%s' "$INPUT" | perl -MIO::Socket::UNIX -e '
+    $SIG{ALRM} = sub { exit 0 };
+    alarm(8);
     my $raw = do { local $/; <STDIN> };
     my ($cwd) = $raw =~ /"cwd"\s*:\s*"([^"]+)"/;
     exit 0 unless $cwd;
+    my ($tc_id) = $raw =~ /"toolCall"\s*:\s*\{[^{}]*"id"\s*:\s*"([^"]+)"/;
     my $tn = $ARGV[1];
+    $tn =~ s/([\\"])/\\$1/g;
     my $extra = length($tn) ? ",\"_task_name\":\"$tn\"" : "";
+    my $tc_field = defined($tc_id) ? ",\"_tool_call_id\":\"$tc_id\"" : "";
     my $s = IO::Socket::UNIX->new(Peer => $ARGV[0], Type => SOCK_STREAM) or exit 0;
-    print $s "{\"_resolved\":true,\"cwd\":\"$cwd\"$extra}";
+    print $s "{\"_resolved\":true,\"cwd\":\"$cwd\"$extra$tc_field}";
     shutdown($s, 1);
-  ' "$SOCK" "$TASK_NAME" >/dev/null 2>&1 || true
+  ' "$SOCK" "${CC_TASK_NAME:-}" >/dev/null 2>&1 || true
 fi
 printf '{}'
 "#;
 
 const AGY_HOOK_STOP: &str = r#"#!/bin/sh
-SOCK="${CC_PERM_SOCKET:-/tmp/cc-permissions-agy.sock}"
+SOCK="${CC_PERM_SOCKET:-}"
 INPUT=$(cat)
-if [ -S "$SOCK" ]; then
-  TN_FIELD=""
-  [ -n "$CC_TASK_NAME" ] && TN_FIELD="\"_task_name\":\"$CC_TASK_NAME\","
-  TAGGED="{\"_harness\":\"agy\",\"_hook\":\"Stop\",${TN_FIELD}${INPUT#\{}"
-  printf '%s' "$TAGGED" | perl -MIO::Socket::UNIX -e '
+if [ -n "$SOCK" ] && [ -S "$SOCK" ]; then
+  printf '%s' "$INPUT" | perl -MIO::Socket::UNIX -e '
+    $SIG{ALRM} = sub { exit 0 };
+    alarm(8);
     my $d = do { local $/; <STDIN> };
+    my $tn = $ARGV[1];
+    $tn =~ s/([\\"])/\\$1/g;
+    my $extra = length($tn) ? ",\"_task_name\":\"$tn\"" : "";
+    if ($d =~ /^\s*\{\s*\}\s*$/) {
+      $d = "{\"_harness\":\"agy\",\"_hook\":\"Stop\"$extra}";
+    } elsif (!($d =~ s/^\s*\{/{"_harness":"agy","_hook":"Stop"$extra,/)) {
+      exit 0;
+    }
     my $s = IO::Socket::UNIX->new(Peer => $ARGV[0], Type => SOCK_STREAM) or exit 0;
     print $s $d;
     shutdown($s, 1);
-  ' "$SOCK" >/dev/null 2>&1 || true
+  ' "$SOCK" "${CC_TASK_NAME:-}" >/dev/null 2>&1 || true
 fi
 printf '{}'
 "#;
@@ -1651,6 +1696,138 @@ mod tests {
             cmd,
             "CC_PERM_SOCKET=/tmp/new.sock CC_TASK_NAME=task-a ./hooks/stop.sh"
         );
+        // Also upgrades legacy PreToolUse timeout and writes fresh hook scripts
+        assert_eq!(
+            updated["clat-dashboard"]["PreToolUse"][0]["hooks"][0]["timeout"],
+            150
+        );
+        assert!(agents_dir.join("hooks/pre-tool-use.sh").is_file());
+    }
+
+    #[test]
+    fn agy_pre_tool_use_script_handles_missing_socket_and_live_socket() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::process::Stdio;
+
+        let dir = TempDir::new().unwrap();
+        let hooks_dir = dir.path().join("hooks");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        write_agy_hook_scripts(&hooks_dir).unwrap();
+        let pre_script = hooks_dir.join("pre-tool-use.sh");
+        let post_script = hooks_dir.join("post-tool-use.sh");
+
+        // 1. Unset CC_PERM_SOCKET → immediate pass-through {"decision":"allow"}
+        let mut child = Command::new(&pre_script)
+            .env_remove(crate::permission::SOCKET_ENV)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"cwd":"/tmp","toolCall":{"id":"c1","name":"run_command"}}"#)
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            r#"{"decision":"allow"}"#
+        );
+
+        // Live-socket tests require `perl` with IO::Socket::UNIX (available on
+        // macOS/Linux hosts, absent in the minimal Nix build sandbox).
+        let has_perl = Command::new("perl")
+            .args(["-MIO::Socket::UNIX", "-e", "1"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_perl {
+            eprintln!("skipping live-socket hook assertions: perl IO::Socket::UNIX unavailable");
+            return;
+        }
+
+        // 2. Live socket with leading whitespace JSON → injects fields cleanly and relays response
+        let sock_path = dir.path().join("test.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = String::new();
+            stream.read_to_string(&mut buf).unwrap();
+            stream.write_all(br#"{"decision":"auto_approve"}"#).unwrap();
+            buf
+        });
+
+        let mut child = Command::new(&pre_script)
+            .env(crate::permission::SOCKET_ENV, &sock_path)
+            .env(crate::permission::TASK_NAME_ENV, "my-task")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"  \n{\"cwd\":\"/wt\",\"toolCall\":{\"id\":\"c1\",\"name\":\"run_command\",\"args\":{\"CommandLine\":\"ls -la\"}}}")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            r#"{"decision":"auto_approve"}"#
+        );
+
+        let received = server.join().unwrap();
+        let event: crate::permission::HookEvent = serde_json::from_str(&received).unwrap();
+        match event {
+            crate::permission::HookEvent::AgyPreToolUse(req) => {
+                assert_eq!(req.tool_call_id.as_deref(), Some("c1"));
+                assert_eq!(req.tool_name, "run_command");
+                assert_eq!(req.task_name_hint.as_deref(), Some("my-task"));
+            }
+            _ => panic!("expected AgyPreToolUse, got: {received}"),
+        }
+
+        // 3. post-tool-use.sh forwards _tool_call_id
+        let sock_path2 = dir.path().join("test2.sock");
+        let listener2 = UnixListener::bind(&sock_path2).unwrap();
+        let server2 = std::thread::spawn(move || {
+            let (mut stream, _) = listener2.accept().unwrap();
+            let mut buf = String::new();
+            stream.read_to_string(&mut buf).unwrap();
+            buf
+        });
+        let mut child = Command::new(&post_script)
+            .env(crate::permission::SOCKET_ENV, &sock_path2)
+            .env(crate::permission::TASK_NAME_ENV, "my-task")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"cwd":"/wt","toolCall":{"id":"call-99","name":"run_command"}}"#)
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "{}");
+
+        let received2 = server2.join().unwrap();
+        let event2: crate::permission::HookEvent = serde_json::from_str(&received2).unwrap();
+        assert!(matches!(
+            event2,
+            crate::permission::HookEvent::Resolved {
+                ref cwd,
+                ref task_name_hint,
+                ref tool_call_id,
+            } if cwd == "/wt"
+                && task_name_hint.as_deref() == Some("my-task")
+                && tool_call_id.as_deref() == Some("call-99")
+        ));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 
 use crossterm::event::KeyEvent;
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -8,7 +9,7 @@ use tokio::sync::mpsc;
 use crate::app::ClatApp;
 use crate::assistant::{AssistantEvent, AssistantSession, SessionKey};
 use crate::permission::{HookEvent, HookProtocol, PermissionRequest};
-use crate::primitives::{ChatId, ClaudeSessionId, MessageRole, ProjectId, TaskName};
+use crate::primitives::{ChatId, ClaudeSessionId, MessageRole, ProjectId, TaskName, WindowId};
 use crate::runtime::Runtime;
 
 use super::ProjectContext;
@@ -17,6 +18,21 @@ use super::state::{Focus, ScreenState};
 use super::telegram;
 
 const EXO_PERM_KEY: &str = "exo";
+
+/// Default maximum time an `agy` `PreToolUse` permission waits in the dashboard
+/// before cleanly handing off to `agy`'s native in-pane permission prompt.
+/// Kept well below the hook's client read alarm (135s) and `agy` deadline (150s).
+const DEFAULT_AGY_PERM_TTL_SECS: u64 = 120;
+const AGY_PERM_TIMEOUT_ENV: &str = "CLAT_AGY_PERM_TIMEOUT_SECS";
+
+fn agy_perm_ttl() -> Duration {
+    let secs = std::env::var(AGY_PERM_TIMEOUT_ENV)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_AGY_PERM_TTL_SECS);
+    Duration::from_secs(secs)
+}
 
 // ── Logging helper ──────────────────────────────────────────────────
 
@@ -111,6 +127,19 @@ fn write_askuser_response(
     let response = crate::permission::make_askuser_response_json(protocol, answer);
     stream.write_all(response.as_bytes())?;
     stream.flush()
+}
+
+pub(super) fn write_passthrough_to_stream(
+    mut stream: UnixStream,
+    protocol: HookProtocol,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let response = crate::permission::make_passthrough_response_json(protocol);
+    if !response.is_empty() {
+        stream.write_all(response.as_bytes())?;
+        stream.flush()?;
+    }
+    Ok(())
 }
 
 /// Write the PermissionRequest/PreToolUse response. Consumes the resolved struct.
@@ -1001,11 +1030,13 @@ pub(super) async fn dispatch_hook_event<R: Runtime>(
         HookEvent::Resolved {
             cwd,
             task_name_hint,
+            tool_call_id,
         } => {
             handle_hook_resolved(
                 state,
                 &cwd,
                 task_name_hint.as_deref(),
+                tool_call_id.as_deref(),
                 tg_tx,
                 &mut tg_perm.ids,
             );
@@ -1054,6 +1085,7 @@ pub(super) async fn dispatch_hook_event<R: Runtime>(
                 stream,
                 request,
                 app.skip_permissions(),
+                || app.focused_windows(),
                 tg_tx,
                 &mut tg_perm.ids,
                 &mut tg_perm.counter,
@@ -1123,11 +1155,19 @@ fn handle_hook_resolved(
     state: &mut ScreenState,
     cwd: &str,
     task_name_hint: Option<&str>,
+    tool_call_id: Option<&str>,
     tg_tx: Option<&mpsc::UnboundedSender<telegram::TgOutbound>>,
     tg_perm_ids: &mut HashSet<u64>,
 ) {
-    if let Some(perm) = state.resolve_permission(cwd, task_name_hint) {
-        let _ = write_response_to_stream(perm.stream, perm.protocol, false, None);
+    if let Some(perm) = state.resolve_permission(cwd, task_name_hint, tool_call_id) {
+        match perm.protocol {
+            HookProtocol::Agy => {
+                let _ = write_passthrough_to_stream(perm.stream, perm.protocol);
+            }
+            HookProtocol::Claude => {
+                let _ = write_response_to_stream(perm.stream, perm.protocol, false, None);
+            }
+        }
         if tg_perm_ids.remove(&perm.perm_id) {
             notify_tg_resolved(tg_tx, perm.perm_id, "✅ Resolved in pane");
         }
@@ -1345,29 +1385,40 @@ async fn handle_hook_exo_message<R: Runtime>(
 ///
 /// Unlike Claude Code (which separates `PreToolUse` from `PermissionRequest`),
 /// `agy` fires `PreToolUse` on every tool call before its permission engine.
-/// We fast-path allowed operations immediately (`{"decision":"auto_approve"}`),
-/// block skill-denied tools (`{"decision":"deny"}`), and queue everything else
-/// in the dashboard + Telegram approval UI.
+/// - Untracked/foreign sessions immediately pass through (`{"decision":"allow"}`)
+///   so they never block in an unrelated dashboard's `"exo"` queue.
+/// - Allowed operations fast-path immediately (`{"decision":"auto_approve"}`).
+/// - Skill-denied tools are blocked (`{"decision":"deny"}`).
+/// - Unapproved tools hand off immediately (`{"decision":"allow"}`) to `agy`'s
+///   native in-pane prompt if an attached tmux client is currently viewing that
+///   task's window; otherwise they queue in the dashboard + Telegram UI (with
+///   focus-release and TTL expiry handled in `tick_refresh`).
 #[allow(clippy::too_many_arguments)]
 fn handle_agy_pretool(
     state: &mut ScreenState,
     stream: UnixStream,
     req: PermissionRequest,
     global_skip_permissions: bool,
+    focused_windows: impl FnOnce() -> HashSet<WindowId>,
     tg_tx: Option<&mpsc::UnboundedSender<telegram::TgOutbound>>,
     tg_perm_ids: &mut HashSet<u64>,
     perm_id_counter: &mut u64,
     data_dir: &std::path::Path,
 ) {
     let hint = req.task_name_hint.as_deref();
+    let Some(worktree_root) = state.work_dir_for_cwd(&req.cwd, hint) else {
+        // Untracked or foreign session (e.g. standalone `agy`, ExO/PM, closed task,
+        // or a task belonging to another repository/dashboard). Never fall back to
+        // an empty policy and block under "exo" — defer immediately to `agy`.
+        let _ = write_passthrough_to_stream(stream, HookProtocol::Agy);
+        return;
+    };
+
     let task_name =
         state.task_name_for_cwd_or_hint(&req.cwd, hint, TaskName::from(EXO_PERM_KEY.to_string()));
     state.mark_task_active_by_name(&task_name);
 
-    let worktree_root = state.work_dir_for_cwd(&req.cwd, hint);
-    let policy = worktree_root
-        .as_deref()
-        .and_then(|wd| crate::compound_bash::AgyPolicy::load(std::path::Path::new(wd)))
+    let policy = crate::compound_bash::AgyPolicy::load(std::path::Path::new(&worktree_root))
         .unwrap_or_default();
 
     // 1. Unrestricted mode (`--dangerously-skip-permissions`)
@@ -1437,10 +1488,9 @@ fn handle_agy_pretool(
             .tool_input
             .as_ref()
             .and_then(|input| crate::permission::worktree_scope_target(&req.tool_name, input));
-        let scope_root = worktree_root.as_deref().unwrap_or(&req.cwd);
         let is_outside = target
             .as_deref()
-            .map(|t| crate::permission::is_outside_worktree(scope_root, t))
+            .map(|t| crate::permission::is_outside_worktree(&worktree_root, t))
             .unwrap_or(false);
         if !is_outside {
             log_tool_event(
@@ -1490,10 +1540,7 @@ fn handle_agy_pretool(
             .and_then(|v| v.get("CommandLine"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let wt = worktree_root
-            .as_deref()
-            .map(std::path::Path::new)
-            .unwrap_or_else(|| std::path::Path::new(&req.cwd));
+        let wt = std::path::Path::new(&worktree_root);
         if !command.is_empty() && policy.allows_command(command, wt) {
             log_tool_event(
                 state,
@@ -1533,7 +1580,30 @@ fn handle_agy_pretool(
         return;
     }
 
-    // 8. Queue for operator approval in TUI + Telegram (including `ask_question`)
+    // 8. If an attached tmux client is currently viewing this task's window,
+    //    hand off immediately to `agy`'s native in-pane approval prompt so the
+    //    operator can approve right in the pane instead of seeing a hung UI.
+    if let Some(win_id) = state.task_window(&task_name)
+        && focused_windows().contains(win_id)
+    {
+        log_tool_event(
+            state,
+            &ToolEvent {
+                cwd: &req.cwd,
+                task_name_hint: hint,
+                tool_name: &req.tool_name,
+                tool_input: req.tool_input.as_ref(),
+                outcome: "handoff_pane",
+                auto_approved: None,
+                hook: Some("PreToolUse"),
+            },
+            data_dir,
+        );
+        let _ = write_passthrough_to_stream(stream, HookProtocol::Agy);
+        return;
+    }
+
+    // 9. Queue for operator approval in TUI + Telegram (including `ask_question`)
     enqueue_pending_permission(
         state,
         stream,
@@ -1752,6 +1822,8 @@ fn enqueue_pending_permission(
         askuser_options,
         protocol: req.protocol,
         trust_key,
+        tool_call_id: req.tool_call_id,
+        created_at: Instant::now(),
     };
     state.permissions.add(perm);
 }
@@ -1835,6 +1907,7 @@ pub(super) async fn tick_refresh<R: Runtime>(
     project_contexts: &mut HashMap<ProjectId, ProjectContext>,
     app: &ClatApp<R>,
     tg_tx: Option<&mpsc::UnboundedSender<telegram::TgOutbound>>,
+    tg_perm_ids: &mut HashSet<u64>,
     assistant_tx: &mpsc::UnboundedSender<(SessionKey, AssistantEvent)>,
     skip_permissions: bool,
 ) {
@@ -1875,10 +1948,39 @@ pub(super) async fn tick_refresh<R: Runtime>(
         .iter()
         .map(|t| (t.name.clone(), t.skill_name.clone()))
         .collect();
-    state.update_global_task_mappings(projects_map, work_dirs, skills_map);
+    let windows_map = all_active
+        .iter()
+        .filter_map(|t| t.tmux_window.as_ref().map(|w| (t.name.clone(), w.clone())))
+        .collect();
+    state.update_global_task_mappings(projects_map, work_dirs, skills_map, windows_map);
     for perm in state.permissions.drain_stale(&all_running_names) {
-        notify_tg_resolved(tg_tx, perm.perm_id, "⚪ Expired (task ended)");
+        if tg_perm_ids.remove(&perm.perm_id) {
+            notify_tg_resolved(tg_tx, perm.perm_id, "⚪ Expired (task ended)");
+        }
         let _ = write_response_to_stream(perm.stream, perm.protocol, false, None);
+    }
+    if state.permissions.has_pending_agy() {
+        // 1. If the operator switched tmux focus to a task's window, immediately
+        //    release its pending `agy` PreToolUse hook with pass-through so `agy`
+        //    displays its native in-pane approval prompt.
+        let focused_windows = app.focused_windows();
+        if !focused_windows.is_empty() {
+            let focused_tasks = state.task_names_for_windows(&focused_windows);
+            for perm in state.permissions.drain_agy_for_tasks(&focused_tasks) {
+                if tg_perm_ids.remove(&perm.perm_id) {
+                    notify_tg_resolved(tg_tx, perm.perm_id, "👁 Handed off to pane");
+                }
+                let _ = write_passthrough_to_stream(perm.stream, perm.protocol);
+            }
+        }
+        // 2. Expire any `agy` permissions older than TTL cleanly (pass-through
+        //    to `agy`'s native prompt) well before `agy`'s hook deadline.
+        for perm in state.permissions.drain_expired_agy(agy_perm_ttl()) {
+            if tg_perm_ids.remove(&perm.perm_id) {
+                notify_tg_resolved(tg_tx, perm.perm_id, "⏱ Timed out — handed off to pane");
+            }
+            let _ = write_passthrough_to_stream(perm.stream, perm.protocol);
+        }
     }
     let active = state.active_state_mut();
     active.task_list.update_window_numbers(app.window_numbers());
@@ -1922,5 +2024,194 @@ pub(super) fn detect_vanished_perms(
     for id in &vanished {
         notify_tg_resolved(tg_tx, *id, "✅ Resolved in pane");
         tg_perm_ids.remove(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use tempfile::TempDir;
+
+    fn test_screen_state() -> ScreenState {
+        let exo = super::super::state::ProjectState::new(
+            super::super::chat::AssistantChat::new(),
+            Vec::new(),
+        );
+        ScreenState::new(exo, super::super::keybindings::Keybindings::default())
+    }
+
+    fn make_agy_req(
+        cwd: &str,
+        task_hint: Option<&str>,
+        tool_name: &str,
+        tool_input: serde_json::Value,
+    ) -> PermissionRequest {
+        PermissionRequest {
+            tool_name: tool_name.to_string(),
+            tool_input: Some(tool_input),
+            tool_input_summary: String::new(),
+            cwd: cwd.to_string(),
+            permission_suggestions: Vec::new(),
+            task_name_hint: task_hint.map(|s| s.to_string()),
+            protocol: HookProtocol::Agy,
+            tool_call_id: Some("call-1".to_string()),
+        }
+    }
+
+    #[test]
+    fn agy_pretool_passes_through_untracked_sessions_without_queuing() {
+        let data_dir = TempDir::new().unwrap();
+        let mut state = test_screen_state();
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let mut tg_ids = HashSet::new();
+        let mut counter = 0;
+
+        let req = make_agy_req(
+            "/some/unrelated/repo",
+            None,
+            "run_command",
+            serde_json::json!({"CommandLine": "ls -la"}),
+        );
+        handle_agy_pretool(
+            &mut state,
+            server,
+            req,
+            false,
+            HashSet::new,
+            None,
+            &mut tg_ids,
+            &mut counter,
+            data_dir.path(),
+        );
+
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert_eq!(resp, r#"{"decision":"allow"}"#);
+        assert!(state.permissions.task_names_with_pending().is_empty());
+    }
+
+    #[test]
+    fn agy_pretool_hands_off_immediately_when_task_window_is_focused() {
+        let wt = TempDir::new().unwrap();
+        let data_dir = TempDir::new().unwrap();
+        let mut state = test_screen_state();
+        let task = TaskName::from("eng".to_string());
+        let win = WindowId::from("@42".to_string());
+        state.update_global_task_mappings(
+            HashMap::new(),
+            vec![(task.clone(), wt.path().display().to_string())],
+            HashMap::new(),
+            [(task.clone(), win.clone())].into_iter().collect(),
+        );
+
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let mut tg_ids = HashSet::new();
+        let mut counter = 0;
+        let req = make_agy_req(
+            wt.path().to_str().unwrap(),
+            Some("eng"),
+            "run_command",
+            serde_json::json!({"CommandLine": "perl -e 'print 1'"}),
+        );
+        handle_agy_pretool(
+            &mut state,
+            server,
+            req,
+            false,
+            || [win.clone()].into_iter().collect(),
+            None,
+            &mut tg_ids,
+            &mut counter,
+            data_dir.path(),
+        );
+
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert_eq!(resp, r#"{"decision":"allow"}"#);
+        assert!(state.permissions.task_names_with_pending().is_empty());
+    }
+
+    #[test]
+    fn agy_pretool_queues_when_task_window_is_not_focused() {
+        let wt = TempDir::new().unwrap();
+        let data_dir = TempDir::new().unwrap();
+        let mut state = test_screen_state();
+        let task = TaskName::from("eng".to_string());
+        let win = WindowId::from("@42".to_string());
+        state.update_global_task_mappings(
+            HashMap::new(),
+            vec![(task.clone(), wt.path().display().to_string())],
+            HashMap::new(),
+            [(task.clone(), win)].into_iter().collect(),
+        );
+
+        let (server, _client) = UnixStream::pair().unwrap();
+        let mut tg_ids = HashSet::new();
+        let mut counter = 0;
+        let req = make_agy_req(
+            wt.path().to_str().unwrap(),
+            Some("eng"),
+            "run_command",
+            serde_json::json!({"CommandLine": "perl -e 'print 1'"}),
+        );
+        handle_agy_pretool(
+            &mut state,
+            server,
+            req,
+            false,
+            || [WindowId::from("@0".to_string())].into_iter().collect(),
+            None,
+            &mut tg_ids,
+            &mut counter,
+            data_dir.path(),
+        );
+
+        let queued = state.permissions.peek(&task).unwrap();
+        assert_eq!(queued.tool_call_id.as_deref(), Some("call-1"));
+        assert_eq!(queued.protocol, HookProtocol::Agy);
+    }
+
+    #[test]
+    fn agy_pretool_auto_approves_relative_file_read_inside_worktree() {
+        let wt = TempDir::new().unwrap();
+        std::fs::create_dir_all(wt.path().join("src")).unwrap();
+        std::fs::write(wt.path().join("src/main.rs"), "fn main() {}").unwrap();
+        let data_dir = TempDir::new().unwrap();
+        let mut state = test_screen_state();
+        let task = TaskName::from("eng".to_string());
+        state.update_global_task_mappings(
+            HashMap::new(),
+            vec![(task.clone(), wt.path().display().to_string())],
+            HashMap::new(),
+            HashMap::new(),
+        );
+
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let mut tg_ids = HashSet::new();
+        let mut counter = 0;
+        let req = make_agy_req(
+            wt.path().to_str().unwrap(),
+            Some("eng"),
+            "read_file",
+            serde_json::json!({"Path": "src/main.rs"}),
+        );
+        handle_agy_pretool(
+            &mut state,
+            server,
+            req,
+            false,
+            HashSet::new,
+            None,
+            &mut tg_ids,
+            &mut counter,
+            data_dir.path(),
+        );
+
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(parsed["decision"], "auto_approve");
+        assert!(state.permissions.task_names_with_pending().is_empty());
     }
 }

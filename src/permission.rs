@@ -26,6 +26,9 @@ pub struct PermissionRequest {
     pub task_name_hint: Option<String>,
     /// Which hook protocol to use when writing the decision response.
     pub protocol: HookProtocol,
+    /// Optional tool call ID (e.g. `agy` `toolCall.id`) used to correlate
+    /// `PostToolUse` resolution events with the exact queued permission.
+    pub tool_call_id: Option<String>,
 }
 
 impl<'de> serde::Deserialize<'de> for PermissionRequest {
@@ -54,6 +57,7 @@ impl<'de> serde::Deserialize<'de> for PermissionRequest {
             permission_suggestions: raw.permission_suggestions,
             task_name_hint: raw.task_name_hint,
             protocol: HookProtocol::Claude,
+            tool_call_id: None,
         })
     }
 }
@@ -82,6 +86,7 @@ pub enum HookEvent {
     Resolved {
         cwd: String,
         task_name_hint: Option<String>,
+        tool_call_id: Option<String>,
     },
     Idle {
         cwd: String,
@@ -173,6 +178,11 @@ impl<'de> serde::Deserialize<'de> for HookEvent {
                 }),
                 "PreToolUse" if is_agy => {
                     let tool_call = value.get("toolCall");
+                    let tool_call_id = tool_call
+                        .and_then(|tc| tc.get("id"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string());
                     let tool_name = tool_call
                         .and_then(|tc| tc.get("name"))
                         .and_then(|v| v.as_str())
@@ -190,6 +200,7 @@ impl<'de> serde::Deserialize<'de> for HookEvent {
                         permission_suggestions,
                         task_name_hint,
                         protocol: HookProtocol::Agy,
+                        tool_call_id,
                     }))
                 }
                 "PreToolUse" => Ok(HookEvent::PreToolUse {
@@ -239,9 +250,15 @@ impl<'de> serde::Deserialize<'de> for HookEvent {
         // Legacy events: boolean flag discriminators
         if value.get("_resolved").and_then(|v| v.as_bool()) == Some(true) {
             let cwd = value["cwd"].as_str().unwrap_or("").to_string();
+            let tool_call_id = value
+                .get("_tool_call_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
             return Ok(HookEvent::Resolved {
                 cwd,
                 task_name_hint: task_name_hint.clone(),
+                tool_call_id,
             });
         }
         if value.get("_idle").and_then(|v| v.as_bool()) == Some(true) {
@@ -398,6 +415,37 @@ pub fn session_socket_path_for(harness: crate::harness::HarnessKind) -> PathBuf 
     }
 }
 
+/// Per-instance socket path scoped to `data_dir` for `agy`, so dashboards in
+/// different repositories/data directories never share a global socket or
+/// hijack hooks from unrelated sessions.
+///
+/// Uses a deterministic 64-bit FNV-1a hash of the canonical `data_dir` path to
+/// keep the Unix socket path short (well below macOS's 104-byte `sun_path` limit).
+/// For Claude, preserves the legacy `/tmp/cc-permissions.sock` path.
+pub fn session_socket_path_in(
+    data_dir: &std::path::Path,
+    harness: crate::harness::HarnessKind,
+) -> PathBuf {
+    match harness {
+        crate::harness::HarnessKind::Claude => session_socket_path_for(harness),
+        crate::harness::HarnessKind::Agy => {
+            let canonical =
+                std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+            let hash = fnv1a_64(canonical.to_string_lossy().as_bytes());
+            PathBuf::from(format!("/tmp/cc-permissions-agy-{hash:016x}.sock"))
+        }
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 /// Default Claude socket path (preserved for legacy fallback).
 pub fn session_socket_path() -> PathBuf {
     session_socket_path_for(crate::harness::HarnessKind::Claude)
@@ -462,6 +510,20 @@ pub fn make_response_json_for(
             }
             Value::Object(obj).to_string()
         }
+    }
+}
+
+/// Format a pass-through response that defers the permission decision to the
+/// harness's native permission engine (e.g. `agy`'s `.agents/session-settings.json`
+/// and interactive in-pane prompt).
+///
+/// - `Agy`: `{"decision":"allow"}` — allows `PreToolUse` to finish without
+///   auto-approving or denying so `agy` evaluates its own permission engine.
+/// - `Claude`: empty string — dropping the stream lets Claude fall through.
+pub fn make_passthrough_response_json(protocol: HookProtocol) -> &'static str {
+    match protocol {
+        HookProtocol::Agy => r#"{"decision":"allow"}"#,
+        HookProtocol::Claude => "",
     }
 }
 
@@ -610,7 +672,7 @@ pub fn send_pm_message(
 ) -> anyhow::Result<()> {
     let sock = read_socket_breadcrumb_in(data_dir, project_root, harness)
         .map(PathBuf::from)
-        .unwrap_or_else(|| session_socket_path_for(harness));
+        .unwrap_or_else(|| session_socket_path_in(data_dir, harness));
 
     let payload = serde_json::json!({
         "_pm_message": true,
@@ -649,7 +711,7 @@ pub fn send_exo_message(
 ) -> anyhow::Result<()> {
     let sock = read_socket_breadcrumb_in(data_dir, project_root, harness)
         .map(PathBuf::from)
-        .unwrap_or_else(|| session_socket_path_for(harness));
+        .unwrap_or_else(|| session_socket_path_in(data_dir, harness));
 
     let payload = serde_json::json!({
         "_exo_message": true,
@@ -798,15 +860,21 @@ pub fn worktree_scope_target(tool_name: &str, tool_input: &Value) -> Option<Stri
 
 /// Check whether `target` is outside the worktree rooted at `cwd`.
 ///
-/// Resolves both paths via `fs::canonicalize` to handle symlinks,
-/// then checks the prefix relationship.  For non-existent targets
-/// (e.g. Write creating a new file), walks up to the closest existing
-/// ancestor, canonicalizes that, and re-appends the tail.
+/// Relative `target` paths are resolved relative to `cwd` (not the dashboard
+/// process's working directory). Both paths are canonicalized to handle
+/// symlinks, walking up to the closest existing ancestor for non-existent
+/// targets while normalizing `.` and `..` components.
 pub fn is_outside_worktree(cwd: &str, target: &str) -> bool {
     use std::path::Path;
 
     let worktree = std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
-    let resolved = resolve_best_effort(Path::new(target));
+    let target_path = Path::new(target);
+    let joined = if target_path.is_relative() {
+        worktree.join(target_path)
+    } else {
+        target_path.to_path_buf()
+    };
+    let resolved = resolve_best_effort(&joined);
 
     !resolved.starts_with(&worktree)
 }
@@ -815,7 +883,7 @@ pub fn is_outside_worktree(cwd: &str, target: &str) -> bool {
 ///
 /// If the full path doesn't exist (common for Write targets), walk up
 /// until we find an ancestor that does exist, canonicalize it, then
-/// re-append the remaining components.
+/// re-append the remaining components (normalizing `.` and `..`).
 fn resolve_best_effort(path: &std::path::Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
@@ -830,13 +898,27 @@ fn resolve_best_effort(path: &std::path::Path) -> PathBuf {
                 tail.push(name.to_os_string());
                 ancestor.pop();
             }
-            None => return path.to_path_buf(), // bail — can't walk further
+            None => {
+                // Handle trailing `..` / `.` where file_name() returns None.
+                if ancestor.ends_with("..") {
+                    tail.push(std::ffi::OsString::from(".."));
+                    ancestor.pop();
+                } else if ancestor.ends_with(".") {
+                    ancestor.pop();
+                } else {
+                    return path.to_path_buf(); // bail — can't walk further
+                }
+            }
         }
     }
 
     let mut resolved = std::fs::canonicalize(&ancestor).unwrap_or(ancestor);
     for component in tail.into_iter().rev() {
-        resolved.push(component);
+        if component == ".." {
+            resolved.pop();
+        } else if component != "." {
+            resolved.push(component);
+        }
     }
     resolved
 }
@@ -1507,6 +1589,7 @@ mod tests {
         match deser(json) {
             HookEvent::AgyPreToolUse(req) => {
                 assert_eq!(req.protocol, HookProtocol::Agy);
+                assert_eq!(req.tool_call_id.as_deref(), Some("c1"));
                 assert_eq!(req.tool_name, "run_command");
                 assert_eq!(req.tool_input_summary, "git push origin main");
                 assert_eq!(req.task_name_hint.as_deref(), Some("eng"));
@@ -1578,5 +1661,64 @@ mod tests {
             worktree_scope_target("write_file", &input).as_deref(),
             Some("/wt/src/main.rs")
         );
+    }
+
+    #[test]
+    fn deser_resolved_extracts_tool_call_id() {
+        let json =
+            r#"{"_resolved":true,"cwd":"/wt/eng","_task_name":"eng","_tool_call_id":"call-42"}"#;
+        match deser(json) {
+            HookEvent::Resolved {
+                cwd,
+                task_name_hint,
+                tool_call_id,
+            } => {
+                assert_eq!(cwd, "/wt/eng");
+                assert_eq!(task_name_hint.as_deref(), Some("eng"));
+                assert_eq!(tool_call_id.as_deref(), Some("call-42"));
+            }
+            _ => panic!("expected Resolved"),
+        }
+    }
+
+    #[test]
+    fn session_socket_path_in_isolates_agy_by_data_dir() {
+        let a = TempDir::new().unwrap();
+        let b = TempDir::new().unwrap();
+        let sock_a = session_socket_path_in(a.path(), crate::harness::HarnessKind::Agy);
+        let sock_b = session_socket_path_in(b.path(), crate::harness::HarnessKind::Agy);
+        assert_ne!(sock_a, sock_b);
+        assert_eq!(
+            sock_a,
+            session_socket_path_in(a.path(), crate::harness::HarnessKind::Agy)
+        );
+        // Must stay comfortably below macOS's 104-byte Unix socket sun_path limit.
+        assert!(sock_a.to_string_lossy().len() < 80);
+    }
+
+    #[test]
+    fn make_passthrough_response_json_per_protocol() {
+        let agy: Value =
+            serde_json::from_str(make_passthrough_response_json(HookProtocol::Agy)).unwrap();
+        assert_eq!(agy["decision"], "allow");
+        assert_eq!(make_passthrough_response_json(HookProtocol::Claude), "");
+    }
+
+    #[test]
+    fn is_outside_worktree_resolves_relative_paths_against_worktree() {
+        let parent = TempDir::new().unwrap();
+        let wt = parent.path().join("wt");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(wt.join("src/main.rs"), "").unwrap();
+        let wt_str = wt.to_str().unwrap();
+
+        // Relative existing & non-existing paths inside worktree
+        assert!(!is_outside_worktree(wt_str, "src/main.rs"));
+        assert!(!is_outside_worktree(wt_str, "src/new_file.rs"));
+        assert!(!is_outside_worktree(wt_str, "./src/main.rs"));
+
+        // Relative paths escaping worktree (existing & non-existing)
+        assert!(is_outside_worktree(wt_str, "../secret.txt"));
+        assert!(is_outside_worktree(wt_str, "nonexistent/../../secret.txt"));
     }
 }

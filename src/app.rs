@@ -601,14 +601,12 @@ impl<R: Runtime> ClatApp<R> {
                 )
             })?;
             self.runtime.recreate_worktree(repo_root, work_dir)?;
-            // Extract task name from worktree dir for hook env embedding.
-            let wt_name = work_dir.file_name().and_then(|n| n.to_str());
             harness.setup_dir_config(
                 repo_root,
                 work_dir,
                 &SkillPermissions::default(),
                 &jwt_token,
-                wt_name,
+                Some(task.name.as_str()),
             )?;
         }
 
@@ -806,6 +804,11 @@ impl<R: Runtime> ClatApp<R> {
 
     pub fn window_numbers(&self) -> HashMap<WindowId, String> {
         crate::runtime::tmux_window_numbers()
+    }
+
+    /// Window IDs currently displayed by attached tmux clients (empty when detached).
+    pub fn focused_windows(&self) -> std::collections::HashSet<WindowId> {
+        self.runtime.focused_windows()
     }
 
     pub async fn insert_session_message(
